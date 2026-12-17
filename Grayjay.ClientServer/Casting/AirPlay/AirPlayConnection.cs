@@ -167,6 +167,8 @@ public sealed class AirPlayConnection : IDisposable
     private HapStream _stream;
     private int _cseq;
     private int _owedReplies;
+    private AirPlayDigestAuth? _digest;
+    private string? _digestPassword;
     private readonly string _dacpId = $"{Random.Shared.NextInt64():X}";
     private readonly int _activeRemote = Random.Shared.Next();
     private bool _disposed;
@@ -199,7 +201,16 @@ public sealed class AirPlayConnection : IDisposable
         var tcp = new TcpClient { NoDelay = true };
         try
         {
-            await tcp.ConnectAsync(host, port, ct);
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            connectCts.CancelAfter(5000);
+            try
+            {
+                await tcp.ConnectAsync(host, port, connectCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Connecting to {host}:{port} timed out");
+            }
             return new AirPlayConnection(tcp);
         }
         catch
@@ -212,6 +223,12 @@ public sealed class AirPlayConnection : IDisposable
     internal void EnableEncryption(byte[] writeKey, byte[] readKey)
     {
         _stream = new HapStream(_netStream, new HapCrypto.HapSession(writeKey, readKey));
+    }
+
+    public void SetDigestPassword(string? password)
+    {
+        _digestPassword = password;
+        _digest = null;
     }
 
     public async Task<AirPlayHttpResponse> RequestAsync(
@@ -262,89 +279,107 @@ public sealed class AirPlayConnection : IDisposable
                 _owedReplies--;
             }
 
-            var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                ["CSeq"] = (++_cseq).ToString(),
-                ["DACP-ID"] = _dacpId,
-                ["Active-Remote"] = _activeRemote.ToString(),
-                ["Client-Instance"] = _dacpId,
-                ["User-Agent"] = DefaultUserAgent,
-                ["X-Apple-Client-Name"] = ClientName,
-            };
-            if (headers != null)
-            {
-                foreach (var kv in headers)
-                    h[kv.Key] = kv.Value;
-            }
-            if (contentType != null)
-                h["Content-Type"] = contentType;
-            h["Content-Length"] = (body?.Length ?? 0).ToString();
-
-            var sb = new StringBuilder();
-            sb.Append(method).Append(' ').Append(target).Append(' ').Append(protocol).Append("\r\n");
-            foreach (var kv in h)
-                sb.Append(kv.Key).Append(": ").Append(kv.Value).Append("\r\n");
-            sb.Append("\r\n");
-            var headBytes = Encoding.UTF8.GetBytes(sb.ToString());
-            var requestBytes = new byte[headBytes.Length + (body?.Length ?? 0)];
-            Buffer.BlockCopy(headBytes, 0, requestBytes, 0, headBytes.Length);
-            if (body != null && body.Length > 0)
-                Buffer.BlockCopy(body, 0, requestBytes, headBytes.Length, body.Length);
-
-            var beforeReceived = _stream.ReceivedBytes;
-            var beforeBuffered = _stream.BufferedBytes;
-            try
-            {
-                await _stream.WriteAsync(requestBytes, ct);
-            }
-            catch
-            {
-                MarkBroken();
-                throw;
-            }
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(timeoutMs);
-            WireMessage? msg;
-            try
-            {
-                msg = await _stream.ReadMessageAsync(timeoutCts.Token);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                if (_stream.ReceivedBytes != beforeReceived || _stream.BufferedBytes != beforeBuffered)
-                    MarkBroken();
-                else
-                    _owedReplies++;
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                if (_stream.ReceivedBytes != beforeReceived || _stream.BufferedBytes != beforeBuffered)
+                var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
-                    // A reply started but did not finish: the stream is out of step.
-                    MarkBroken();
-                    throw new IOException($"{method} {target} timed out after response started", new TimeoutException());
+                    ["CSeq"] = (++_cseq).ToString(),
+                    ["DACP-ID"] = _dacpId,
+                    ["Active-Remote"] = _activeRemote.ToString(),
+                    ["Client-Instance"] = _dacpId,
+                    ["User-Agent"] = DefaultUserAgent,
+                    ["X-Apple-Client-Name"] = ClientName,
+                };
+                if (headers != null)
+                {
+                    foreach (var kv in headers)
+                        h[kv.Key] = kv.Value;
                 }
-                _owedReplies++;
-                throw new TimeoutException($"{method} {target} timed out");
+                if (contentType != null)
+                    h["Content-Type"] = contentType;
+                if (_digest != null)
+                    h["Authorization"] = _digest.Authorization(method, target);
+                h["Content-Length"] = (body?.Length ?? 0).ToString();
+
+                var sb = new StringBuilder();
+                sb.Append(method).Append(' ').Append(target).Append(' ').Append(protocol).Append("\r\n");
+                foreach (var kv in h)
+                    sb.Append(kv.Key).Append(": ").Append(kv.Value).Append("\r\n");
+                sb.Append("\r\n");
+                var headBytes = Encoding.UTF8.GetBytes(sb.ToString());
+                var requestBytes = new byte[headBytes.Length + (body?.Length ?? 0)];
+                Buffer.BlockCopy(headBytes, 0, requestBytes, 0, headBytes.Length);
+                if (body != null && body.Length > 0)
+                    Buffer.BlockCopy(body, 0, requestBytes, headBytes.Length, body.Length);
+
+                var beforeReceived = _stream.ReceivedBytes;
+                var beforeBuffered = _stream.BufferedBytes;
+                try
+                {
+                    await _stream.WriteAsync(requestBytes, ct);
+                }
+                catch
+                {
+                    MarkBroken();
+                    throw;
+                }
+
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(timeoutMs);
+                WireMessage? msg;
+                try
+                {
+                    msg = await _stream.ReadMessageAsync(timeoutCts.Token);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    if (_stream.ReceivedBytes != beforeReceived || _stream.BufferedBytes != beforeBuffered)
+                        MarkBroken();
+                    else
+                        _owedReplies++;
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    if (_stream.ReceivedBytes != beforeReceived || _stream.BufferedBytes != beforeBuffered)
+                    {
+                        // A reply started but did not finish: the stream is out of step.
+                        MarkBroken();
+                        throw new IOException($"{method} {target} timed out after response started", new TimeoutException());
+                    }
+                    _owedReplies++;
+                    throw new TimeoutException($"{method} {target} timed out");
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException)
+                {
+                    MarkBroken();
+                    throw;
+                }
+                if (msg == null)
+                {
+                    MarkBroken();
+                    throw new IOException("Connection closed by receiver");
+                }
+                if (!msg.IsResponse)
+                {
+                    MarkBroken();
+                    throw new IOException($"Expected response but got '{msg.Method} {msg.Target}'");
+                }
+
+                var response = new AirPlayHttpResponse { Status = msg.Status, Headers = msg.Headers, Body = msg.Body };
+                if (response.Status == 401 && attempt == 0 && !string.IsNullOrEmpty(_digestPassword)
+                    && response.Headers.TryGetValue("WWW-Authenticate", out var challengeHeader))
+                {
+                    var digest = AirPlayDigestAuth.TryParse(challengeHeader, _digestPassword);
+                    if (digest != null)
+                    {
+                        _digest = digest;
+                        continue;
+                    }
+                }
+                return response;
             }
-            catch (Exception ex) when (ex is IOException or InvalidDataException)
-            {
-                MarkBroken();
-                throw;
-            }
-            if (msg == null)
-            {
-                MarkBroken();
-                throw new IOException("Connection closed by receiver");
-            }
-            if (!msg.IsResponse)
-            {
-                MarkBroken();
-                throw new IOException($"Expected response but got '{msg.Method} {msg.Target}'");
-            }
-            return new AirPlayHttpResponse { Status = msg.Status, Headers = msg.Headers, Body = msg.Body };
+            throw new IOException("Authentication retry exhausted");
         }
         finally
         {

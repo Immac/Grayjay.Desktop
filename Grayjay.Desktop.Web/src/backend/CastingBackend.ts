@@ -27,7 +27,15 @@ export abstract class CastingBackend {
     }
 
     static async enterPin(pin: string): Promise<void> {
-        await Backend.GET("/casting/EnterPin?pin=" + encodeURIComponent(pin));
+        await Backend.POST("/casting/EnterPin", JSON.stringify({ secret: pin }), "application/json");
+    }
+
+    static async enterPassword(password: string): Promise<void> {
+        await Backend.POST("/casting/EnterPassword", JSON.stringify({ secret: password }), "application/json");
+    }
+
+    static async activeDeviceSnapshot(): Promise<{ device?: CastingDeviceInfo; state: number; isPlaying: boolean; time: number; duration: number; volume: number; speed: number; }> {
+        return await Backend.GET("/casting/ActiveDeviceSnapshot");
     }
 
     static async disconnect(): Promise<void> {

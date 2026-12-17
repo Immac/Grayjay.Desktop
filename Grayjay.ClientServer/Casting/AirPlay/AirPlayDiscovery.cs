@@ -71,6 +71,11 @@ public sealed class AirPlayDiscovery : IDisposable
                     txt[t[..idx]] = t[(idx + 1)..];
             }
 
+            // Receivers restricted to their owner's Apple devices cannot be paired by a third-party sender.
+            if ((txt.TryGetValue("act", out var act) && act.Trim() == "2")
+                || (txt.TryGetValue("acl", out var acl) && acl.Trim() == "1"))
+                continue;
+
             // Our video session protocol is AirPlay video v2 (feature bit 49 = high-word bit 17).
             if (!SupportsVideoV2(txt))
                 continue;

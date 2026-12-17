@@ -11,6 +11,22 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace Grayjay.ClientServer.Controllers
 {
+    public class CastingSecretRequest
+    {
+        public string Secret { get; set; } = "";
+    }
+
+    public class ActiveCastingDeviceSnapshot
+    {
+        public CastingDeviceInfo? Device { get; set; }
+        public int State { get; set; }
+        public bool IsPlaying { get; set; }
+        public double Time { get; set; }
+        public double Duration { get; set; }
+        public double Volume { get; set; } = 1.0;
+        public double Speed { get; set; } = 1.0;
+    }
+
     [Route("[controller]/[action]")]
     public class CastingController : ControllerBase
     {
@@ -61,12 +77,38 @@ namespace Grayjay.ClientServer.Controllers
             return Ok();
         }
 
-        [HttpGet]
-        public ActionResult EnterPin(string pin)
+        [HttpPost]
+        public ActionResult EnterPin([FromBody] CastingSecretRequest request)
         {
-            if (string.IsNullOrWhiteSpace(pin))
+            if (string.IsNullOrWhiteSpace(request?.Secret))
                 return BadRequest("Missing PIN.");
-            return StateCasting.Instance.SubmitPin(pin) ? Ok() : BadRequest("No AirPlay device is waiting for a PIN.");
+            return StateCasting.Instance.SubmitPin(request.Secret) ? Ok() : BadRequest("No AirPlay device is waiting for a PIN.");
+        }
+
+        [HttpPost]
+        public ActionResult EnterPassword([FromBody] CastingSecretRequest request)
+        {
+            if (string.IsNullOrWhiteSpace(request?.Secret))
+                return BadRequest("Missing password.");
+            return StateCasting.Instance.SubmitPassword(request.Secret) ? Ok() : BadRequest("No AirPlay device is waiting for a password.");
+        }
+
+        [HttpGet]
+        public ActionResult ActiveDeviceSnapshot()
+        {
+            var device = StateCasting.Instance.ActiveDevice;
+            if (device == null)
+                return Ok(new ActiveCastingDeviceSnapshot());
+            return Ok(new ActiveCastingDeviceSnapshot
+            {
+                Device = device.DeviceInfo,
+                State = (int)device.ConnectionState.State,
+                IsPlaying = device.PlaybackState.IsPlaying,
+                Time = device.PlaybackState.Time.TotalSeconds,
+                Duration = device.PlaybackState.Duration.TotalSeconds,
+                Volume = device.PlaybackState.Volume,
+                Speed = device.PlaybackState.Speed > 0 ? device.PlaybackState.Speed : 1.0
+            });
         }
 
         [HttpGet]
@@ -165,6 +207,20 @@ namespace Grayjay.ClientServer.Controllers
         public static async Task LoadSourceAsync(WindowState state, CastingDevice activeDevice, string streamType, double resumePosition, double duration,
             SourceSelection selection, string? title, string thumbnailUrl, double? speed = null, CancellationToken cancellationToken = default, string? tag = null)
         {
+            if (activeDevice.ConnectionState.State == CastConnectionState.Disconnected)
+            {
+                StateCasting.Instance.Connect(activeDevice);
+                var wait = System.Diagnostics.Stopwatch.StartNew();
+                while (activeDevice.ConnectionState.State == CastConnectionState.Connecting && wait.Elapsed < TimeSpan.FromSeconds(10))
+                    await Task.Delay(50, cancellationToken);
+                if (activeDevice.ConnectionState.State != CastConnectionState.Connected)
+                    throw new DialogException(new ExceptionModel()
+                    {
+                        Title = "Could not reconnect casting device",
+                        Message = $"Could not reconnect to {activeDevice.DeviceInfo.Name}.",
+                        CanRetry = true
+                    });
+            }
             var (videoIndex, audioIndex, subtitleIndex, videoIsLocal, audioIsLocal, subtitleIsLocal) = selection;
             var shouldProxy = activeDevice.DeviceInfo.Type != CastProtocolType.FCast;
             var mediaAddress = activeDevice.MediaAddress;
@@ -207,32 +263,41 @@ namespace Grayjay.ClientServer.Controllers
                     });
                 }
 
+                StateCasting.Instance.ReportCastPreparationProgress(-1);
                 try
                 {
-                    var prepared = await LocalHls.PrepareAsync(state, video, audio, cancellationToken);
-                    var url = $"{castBase}/details/AirPlayHlsMaster?token={Uri.EscapeDataString(prepared.Token)}"
-                        + $"&subtitleIndex={(subtitle != null ? subtitleIndex : -1)}"
-                        + $"&subtitleIsLocal={(subtitleIsLocal ? "true" : "false")}"
-                        + $"&windowId={Uri.EscapeDataString(state.WindowID)}";
-                    Logger.i(nameof(CastingController), $"Prepared AirPlay HLS stream for '{title}' at {url}");
-                    cancellationToken.ThrowIfCancellationRequested();
-                    await activeDevice.MediaLoadAsync(streamType, "application/vnd.apple.mpegurl", url,
-                        TimeSpan.FromSeconds(resumePosition), TimeSpan.FromSeconds(duration), title, thumbnailUrl, speed, cancellationToken);
-                    return;
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    Logger.w(nameof(CastingController), "AirPlay HLS preparation/playback failed", ex);
-                    throw new DialogException(new ExceptionModel()
+                    try
                     {
-                        Title = ex is TimeoutException ? "AirPlay receiver did not start playback" : "Could not prepare video for AirPlay",
-                        Message = ex.Message,
-                        CanRetry = true
-                    });
+                        var prepared = await LocalHls.PrepareAsync(state, video, audio, cancellationToken,
+                            progress => StateCasting.Instance.ReportCastPreparationProgress(progress));
+                        var url = $"{castBase}/details/AirPlayHlsMaster?token={Uri.EscapeDataString(prepared.Token)}"
+                            + $"&subtitleIndex={(subtitle != null ? subtitleIndex : -1)}"
+                            + $"&subtitleIsLocal={(subtitleIsLocal ? "true" : "false")}"
+                            + $"&windowId={Uri.EscapeDataString(state.WindowID)}";
+                        Logger.i(nameof(CastingController), $"Prepared AirPlay HLS stream for '{title}' at {url}");
+                        cancellationToken.ThrowIfCancellationRequested();
+                        await activeDevice.MediaLoadAsync(streamType, "application/vnd.apple.mpegurl", url,
+                            TimeSpan.FromSeconds(resumePosition), TimeSpan.FromSeconds(duration), title, thumbnailUrl, speed, cancellationToken);
+                        return;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.w(nameof(CastingController), "AirPlay HLS preparation/playback failed", ex);
+                        throw new DialogException(new ExceptionModel()
+                        {
+                            Title = ex is TimeoutException ? "AirPlay receiver did not start playback" : "Could not prepare video for AirPlay",
+                            Message = ex.Message,
+                            CanRetry = true
+                        });
+                    }
+                }
+                finally
+                {
+                    StateCasting.Instance.ReportCastPreparationProgress(null);
                 }
             }
 

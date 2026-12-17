@@ -160,12 +160,19 @@ public static class AirPlayPairing
     /// Starts PIN pair-setup: asks the receiver to show a code (/pair-pin-start) and sends the SRP start.
     /// The receiver displays a 4-digit PIN that the user must enter to finish the pairing.
     /// </summary>
-    public static async Task<PinPairingSession> StartPinPairingAsync(string host, int port, CancellationToken ct)
+    public static Task<PinPairingSession> StartPinPairingAsync(string host, int port, CancellationToken ct)
+        => StartPairingAsync(host, port, showPin: true, ct);
+
+    public static Task<PinPairingSession> StartPasswordPairingAsync(string host, int port, CancellationToken ct)
+        => StartPairingAsync(host, port, showPin: false, ct);
+
+    private static async Task<PinPairingSession> StartPairingAsync(string host, int port, bool showPin, CancellationToken ct)
     {
         var conn = await AirPlayConnection.ConnectAsync(host, port, ct);
         try
         {
-            await conn.RequestAsync("POST", "/pair-pin-start", "HTTP/1.1", PairingHeaders, Array.Empty<byte>(), OctetStream, ct);
+            if (showPin)
+                await conn.RequestAsync("POST", "/pair-pin-start", "HTTP/1.1", PairingHeaders, Array.Empty<byte>(), OctetStream, ct);
             var m2Resp = await conn.RequestAsync("POST", "/pair-setup", "HTTP/1.1", PairingHeaders,
                 HapTlv8.Encode((HapTlv8.Method, new byte[] { 0 }), (HapTlv8.State, new byte[] { 1 })),
                 OctetStream, ct);
@@ -234,6 +241,7 @@ public static class AirPlayPairing
         var conn = await AirPlayConnection.ConnectAsync(host, port, ct);
         try
         {
+            conn.SetDigestPassword(credentials.Password);
             var shared = await PairVerifyAsync(conn, credentials, ct);
             conn.EnableEncryption(
                 HapCrypto.Hkdf(shared, "Control-Salt", "Control-Write-Encryption-Key"),

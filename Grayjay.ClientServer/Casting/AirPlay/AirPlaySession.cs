@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -7,6 +8,8 @@ using Grayjay.Desktop.POC;
 namespace Grayjay.ClientServer.Casting.AirPlay;
 
 public enum AirPlayPlaybackState { Unknown, Loading, Playing, Paused, Stopped }
+
+public enum AirPlayRemoteCommand { Play, Pause, PlayPause, Next, Previous, Back }
 
 public sealed class AirPlayProtocolException : Exception
 {
@@ -85,6 +88,8 @@ public sealed class AirPlaySession : IAsyncDisposable
     public event Action<string>? ErrorReceived;
     public event Action? MediaEnded;
     public event Action<Exception?>? Disconnected;
+    public event Action<AirPlayRemoteCommand>? RemoteCommandReceived;
+    public event Action<double>? VolumeChanged;
 
     private AirPlaySession(AirPlayConnection control, string host, AirPlaySenderIdentity identity)
     {
@@ -346,6 +351,36 @@ public sealed class AirPlaySession : IAsyncDisposable
     public Task StopAsync(CancellationToken ct) =>
         SendCommandAsync(new Dictionary<string, object?> { ["type"] = "stop" }, ct);
 
+    public async Task<double?> GetVolumeAsync(CancellationToken ct)
+    {
+        if (_closing) return null;
+        var resp = await _control.RequestAsync("GET_PARAMETER", _rtspUri, "RTSP/1.0",
+            body: Encoding.UTF8.GetBytes("volume\r\n"), contentType: "text/parameters", ct: ct, timeoutMs: 5000);
+        if (resp.Status < 200 || resp.Status >= 300)
+            return null;
+        var text = Encoding.UTF8.GetString(resp.Body);
+        foreach (var rawLine in text.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (!line.StartsWith("volume:", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!double.TryParse(line["volume:".Length..].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var decibels))
+                return null;
+            return Math.Clamp((decibels + 30.0) / 30.0, 0.0, 1.0);
+        }
+        return null;
+    }
+
+    public async Task<bool> SetVolumeAsync(double volume, CancellationToken ct)
+    {
+        if (_closing) return false;
+        volume = Math.Clamp(volume, 0.0, 1.0);
+        var decibels = volume <= 0.0001 ? -144.0 : volume * 30.0 - 30.0;
+        var body = Encoding.UTF8.GetBytes($"volume: {decibels.ToString("0.000000", CultureInfo.InvariantCulture)}\r\n");
+        var resp = await _control.RequestAsync("SET_PARAMETER", _rtspUri, "RTSP/1.0",
+            body: body, contentType: "text/parameters", ct: ct, timeoutMs: 5000);
+        return resp.Status >= 200 && resp.Status < 300;
+    }
+
     private async Task SendCommandAsync(Dictionary<string, object?> payload, CancellationToken ct)
     {
         if (_closing) throw new ObjectDisposedException(nameof(AirPlaySession));
@@ -491,6 +526,37 @@ public sealed class AirPlaySession : IAsyncDisposable
         }
         // Playback state arrives either as {type:"playbackState", name:"playing"} or
         // {name:"playbackState", params:{playbackState:"playing"}} depending on the receiver.
+        if (type == "sendMediaRemoteCommand")
+        {
+            var value = inner.GetValueOrDefault("value") as string;
+            if (value == "dvlc" && inner.GetValueOrDefault("volume") is object volumeObj)
+            {
+                try
+                {
+                    var volume = Convert.ToDouble(volumeObj, CultureInfo.InvariantCulture);
+                    VolumeChanged?.Invoke(Math.Clamp(volume, 0.0, 1.0));
+                }
+                catch { }
+            }
+            else
+            {
+                AirPlayRemoteCommand? command = value switch
+                {
+                    "play" => AirPlayRemoteCommand.Play,
+                    "paus" => AirPlayRemoteCommand.Pause,
+                    "plps" => AirPlayRemoteCommand.PlayPause,
+                    "nitm" => AirPlayRemoteCommand.Next,
+                    "pitm" => AirPlayRemoteCommand.Previous,
+                    "pbal" => AirPlayRemoteCommand.Back,
+                    _ => null
+                };
+                if (command.HasValue)
+                    RemoteCommandReceived?.Invoke(command.Value);
+            }
+            return;
+        }
+        // Playback state arrives either as {type:"playbackState", name:"playing"} or
+        // {name:"playbackState", params:{playbackState:"playing"}} depending on the receiver.
         var stateName = TryGetStateName(inner);
         if (stateName != null)
         {
@@ -499,6 +565,9 @@ public sealed class AirPlaySession : IAsyncDisposable
             {
                 SignalItemAccepted();
                 PlaybackStateChanged?.Invoke(state);
+                var reason = inner.GetValueOrDefault("reason") as string;
+                if (state == AirPlayPlaybackState.Stopped && string.Equals(reason, "interrupted", StringComparison.OrdinalIgnoreCase))
+                    RemoteCommandReceived?.Invoke(AirPlayRemoteCommand.Back);
             }
             return;
         }
@@ -520,6 +589,14 @@ public sealed class AirPlaySession : IAsyncDisposable
                     break;
                 case "itemPlayedToEnd":
                     MediaEnded?.Invoke();
+                    break;
+                case "rateChanged":
+                    if (inner.GetValueOrDefault("rate") is object rateObj)
+                    {
+                        try { RateChanged?.Invoke(Convert.ToDouble(rateObj, CultureInfo.InvariantCulture)); } catch { }
+                    }
+                    if (TryParseCmTime(inner.GetValueOrDefault("position"), out var pos))
+                        TimeChanged?.Invoke(pos);
                     break;
             }
         }
@@ -558,6 +635,7 @@ public sealed class AirPlaySession : IAsyncDisposable
 
     private async Task PollLoopAsync(CancellationToken token)
     {
+        int ticks = 4;
         while (!token.IsCancellationRequested && !_closing)
         {
             try
@@ -565,6 +643,18 @@ public sealed class AirPlaySession : IAsyncDisposable
                 var reply = await RequestCommandAsync(new Dictionary<string, object?> { ["type"] = "playbackInfo" }, token);
                 if (reply != null && reply.GetValueOrDefault("info") is Dictionary<string, object?> info)
                     HandlePlaybackInfo(info);
+                if (++ticks >= 5)
+                {
+                    ticks = 0;
+                    try
+                    {
+                        var volume = await GetVolumeAsync(token);
+                        if (volume.HasValue)
+                            VolumeChanged?.Invoke(volume.Value);
+                    }
+                    catch (OperationCanceledException) { break; }
+                    catch { }
+                }
                 await Task.Delay(1000, token);
             }
             catch (OperationCanceledException) { break; }

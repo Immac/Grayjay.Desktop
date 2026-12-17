@@ -203,7 +203,10 @@ public static class LocalHls
         var cacheDir = Path.Combine(CacheRoot, key);
 
         if (Entries.TryGetValue(key, out var cached) && File.Exists(Path.Combine(cacheDir, "index.m3u8")) && File.Exists(Path.Combine(cacheDir, "meta.json")))
+        {
+            onProgress?.Invoke(1.0);
             return cached;
+        }
 
         var gate = BuildLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
@@ -211,13 +214,19 @@ public static class LocalHls
         try
         {
             if (Entries.TryGetValue(key, out cached) && File.Exists(Path.Combine(cacheDir, "index.m3u8")) && File.Exists(Path.Combine(cacheDir, "meta.json")))
+            {
+                onProgress?.Invoke(1.0);
                 return cached;
+            }
 
             EnsureCacheRoot();
             CleanupCache();
             cacheLock = await AcquireCacheLockAsync(key, cancellationToken);
             if (Entries.TryGetValue(key, out cached) && File.Exists(Path.Combine(cacheDir, "index.m3u8")) && File.Exists(Path.Combine(cacheDir, "meta.json")))
+            {
+                onProgress?.Invoke(1.0);
                 return cached;
+            }
 
             var meta = new PreparedHls
             {
@@ -245,10 +254,16 @@ public static class LocalHls
                 }
                 catch { }
                 Entries[key] = meta;
+                onProgress?.Invoke(1.0);
                 return meta;
             }
 
             EnsureCacheRoot();
+            var remoteSlots = new List<string>();
+            if (string.IsNullOrWhiteSpace(videoSpec.FilePath)) remoteSlots.Add("video");
+            if (audioSpec != null && string.IsNullOrWhiteSpace(audioSpec.FilePath)) remoteSlots.Add("audio");
+            var progress = new ProgressTracker(onProgress, remoteSlots.ToArray());
+            progress.Phase(0.0);
             var staging = Path.Combine(CacheRoot, $"{key}.building-{Guid.NewGuid():N}");
             Directory.CreateDirectory(staging);
             try
@@ -267,7 +282,7 @@ public static class LocalHls
                     {
                         Logger.i(nameof(LocalHls), $"Downloading video source for AirPlay HLS ({video.Width}x{video.Height})...");
                         var sw = System.Diagnostics.Stopwatch.StartNew();
-                        await DownloadToFileAsync(videoSpec, videoInput, cancellationToken);
+                        await DownloadToFileAsync(videoSpec, videoInput, cancellationToken, p => progress.Download("video", p));
                         Logger.i(nameof(LocalHls), $"Video source downloaded in {sw.Elapsed.TotalSeconds:F1}s ({new FileInfo(videoInput).Length / 1024 / 1024} MB)");
                     }, cancellationToken));
                 }
@@ -278,12 +293,13 @@ public static class LocalHls
                     {
                         Logger.i(nameof(LocalHls), "Downloading audio source for AirPlay HLS...");
                         var sw = System.Diagnostics.Stopwatch.StartNew();
-                        await DownloadToFileAsync(audioSpec, audioPath, cancellationToken);
+                        await DownloadToFileAsync(audioSpec, audioPath, cancellationToken, p => progress.Download("audio", p));
                         Logger.i(nameof(LocalHls), $"Audio source downloaded in {sw.Elapsed.TotalSeconds:F1}s ({new FileInfo(audioPath).Length / 1024} KB)");
                     }, cancellationToken));
                 }
                 if (downloadTasks.Count > 0)
                     await Task.WhenAll(downloadTasks);
+                progress.Phase(0.9);
 
                 cancellationToken.ThrowIfCancellationRequested();
                 var playlist = Path.Combine(staging, "index.m3u8");
@@ -313,6 +329,7 @@ public static class LocalHls
                 if (exitCode != 0 || !File.Exists(playlist))
                     throw new InvalidOperationException($"Could not prepare the AirPlay HLS stream (ffmpeg exit code {exitCode}).");
                 Logger.i(nameof(LocalHls), $"Remuxed to HLS in {ffmpegSw.Elapsed.TotalSeconds:F2}s");
+                progress.Phase(0.98);
 
                 // Inputs are no longer needed after remuxing.
                 TryDeleteFile(videoInput.StartsWith(staging, StringComparison.Ordinal) ? videoInput : null);
@@ -331,12 +348,62 @@ public static class LocalHls
             }
 
             Entries[key] = meta;
+            progress.Phase(1.0);
             return meta;
         }
         finally
         {
             cacheLock?.Dispose();
             gate.Release();
+        }
+    }
+
+    private sealed class ProgressTracker
+    {
+        private readonly Action<double>? _callback;
+        private readonly string[] _slots;
+        private readonly Dictionary<string, double> _values = new();
+        private readonly object _lock = new();
+        private double _last = -1;
+
+        public ProgressTracker(Action<double>? callback, params string[] slots)
+        {
+            _callback = callback;
+            _slots = slots;
+        }
+
+        public void Download(string slot, double fraction)
+        {
+            Action<double>? callback = null;
+            double overall = 0;
+            lock (_lock)
+            {
+                _values[slot] = Math.Clamp(fraction, 0, 1);
+                if (_slots.Length > 0)
+                    overall = _slots.Sum(s => _values.TryGetValue(s, out var v) ? v : 0) / _slots.Length * 0.9;
+                if (_last < 0 || overall - _last >= 0.005)
+                {
+                    _last = overall;
+                    callback = _callback;
+                }
+            }
+            if (callback != null)
+                callback(overall);
+        }
+
+        public void Phase(double value)
+        {
+            Action<double>? callback = null;
+            lock (_lock)
+            {
+                if (_last < 0 || value >= 1 || value - _last >= 0.005)
+                {
+                    _last = value;
+                    callback = _callback;
+                }
+            }
+            if (callback != null)
+                callback(value);
         }
     }
 
@@ -366,7 +433,7 @@ public static class LocalHls
         try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
-    private static async Task DownloadToFileAsync(InputSpec spec, string outputPath, CancellationToken cancellationToken)
+    private static async Task DownloadToFileAsync(InputSpec spec, string outputPath, CancellationToken cancellationToken, Action<double>? onProgress = null)
     {
         var (totalLength, rangeSupported, finalUrl) = await ProbeAsync(spec, cancellationToken);
         if (totalLength > MaxSourceBytes)
@@ -376,7 +443,7 @@ public static class LocalHls
             throw new InvalidOperationException($"Not enough free temporary disk space to prepare the AirPlay stream ({totalLength / (1024.0 * 1024.0):F0} MB needed, {available / (1024.0 * 1024.0):F0} MB available).");
         if (!rangeSupported || totalLength <= 0)
         {
-            await DownloadSequentialAsync(spec, outputPath, cancellationToken);
+            await DownloadSequentialAsync(spec, outputPath, cancellationToken, onProgress);
             return;
         }
 
@@ -388,12 +455,15 @@ public static class LocalHls
             chunks.Add((pos, Math.Min(pos + ChunkSize - 1, totalLength - 1)));
 
         using var gate = new SemaphoreSlim(MaxWorkers);
+        long completedBytes = 0;
         var tasks = chunks.Select(async chunk =>
         {
             await gate.WaitAsync(cancellationToken);
             try
             {
                 await DownloadChunkAsync(spec, finalUrl, chunk.Start, chunk.End, outputPath, cancellationToken);
+                var completed = Interlocked.Add(ref completedBytes, chunk.End - chunk.Start + 1);
+                onProgress?.Invoke(totalLength > 0 ? Math.Min(1.0, (double)completed / totalLength) : 1.0);
             }
             finally
             {
@@ -401,6 +471,7 @@ public static class LocalHls
             }
         }).ToList();
         await Task.WhenAll(tasks);
+        onProgress?.Invoke(1.0);
     }
 
     private sealed record ProbeResult(long TotalLength, bool RangeSupported, string FinalUrl);
@@ -510,7 +581,7 @@ public static class LocalHls
         throw new IOException($"Failed to download chunk {start}-{end}: {lastError?.Message}", lastError);
     }
 
-    private static async Task CopyToFileWithLimitAsync(HttpContent content, Stream destination, long maxBytes, CancellationToken ct)
+    private static async Task CopyToFileWithLimitAsync(HttpContent content, Stream destination, long maxBytes, long? contentLength, Action<double>? onProgress, CancellationToken ct)
     {
         await using var source = await content.ReadAsStreamAsync(ct);
         var buffer = new byte[81920];
@@ -522,10 +593,13 @@ public static class LocalHls
             if (total > maxBytes)
                 throw new InvalidOperationException($"Source exceeds the maximum allowed size for AirPlay casting ({maxBytes / (1024 * 1024 * 1024)} GB).");
             await destination.WriteAsync(buffer.AsMemory(0, read), ct);
+            if (contentLength is long cl && cl > 0)
+                onProgress?.Invoke(Math.Min(1.0, (double)total / cl));
         }
+        onProgress?.Invoke(1.0);
     }
 
-    private static async Task DownloadSequentialAsync(InputSpec spec, string outputPath, CancellationToken cancellationToken)
+    private static async Task DownloadSequentialAsync(InputSpec spec, string outputPath, CancellationToken cancellationToken, Action<double>? onProgress = null)
     {
         var url = spec.Url!;
         var available = GetAvailableFreeBytes(CacheRoot);
@@ -545,8 +619,9 @@ public static class LocalHls
                     if (resp.Content.Headers.ContentLength is long contentLength && contentLength > MaxSourceBytes)
                         throw new InvalidOperationException($"Source is too large for AirPlay casting (limit is {MaxSourceBytes / (1024 * 1024 * 1024)} GB).");
                     await using var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite, 81920, useAsync: true);
-                    await CopyToFileWithLimitAsync(resp.Content, fs, MaxSourceBytes, cts.Token);
+                    await CopyToFileWithLimitAsync(resp.Content, fs, MaxSourceBytes, resp.Content.Headers.ContentLength, onProgress, cts.Token);
                     await fs.FlushAsync(cancellationToken);
+                    onProgress?.Invoke(1.0);
                 }
                 return;
             }

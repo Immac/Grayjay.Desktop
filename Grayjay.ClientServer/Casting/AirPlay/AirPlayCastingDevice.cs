@@ -31,8 +31,12 @@ public sealed class AirPlayCastingDevice : CastingDevice
 
     /// <summary>Raised when a PIN is shown on the TV; argument is true when a previous PIN was rejected and a new one is shown.</summary>
     public event Action<bool>? PinRequested;
+    /// <summary>Raised when a password-protected receiver needs its password; argument is true after a rejected attempt.</summary>
+    public event Action<bool>? PasswordRequested;
     /// <summary>Raised when the pairing prompt is no longer needed (paired, cancelled or disconnected).</summary>
     public event Action? PinCompleted;
+    /// <summary>Remote control commands arriving from the receiver (PlayPause, Play, Pause, Next, Previous, Back).</summary>
+    public event Action<string>? RemoteCommandReceived;
 
     public AirPlayCastingDevice(CastingDeviceInfo info, AirPlayCredentialStore credentials) : base()
     {
@@ -40,8 +44,7 @@ public sealed class AirPlayCastingDevice : CastingDevice
         _credentials = credentials;
     }
 
-    public override bool CanSetVolume => false;
-    public override bool CanSetSpeed => true;
+        public override bool CanSetSpeed => true;
     public override bool IsSabrSupported => false;
     public override bool SupportsExternalSubtitles => false;
     public override IPEndPoint? LocalEndPoint => _localEndPoint;
@@ -55,7 +58,11 @@ public sealed class AirPlayCastingDevice : CastingDevice
     /// <summary>True once this device has loaded media, so an idle receiver disconnect should keep it selected.</summary>
     public bool HasCastedMedia => _lastContentId != null;
 
-    public bool SubmitPin(string pin)
+    public bool SubmitPin(string pin) => SubmitSecret(pin.Trim());
+
+    public bool SubmitPassword(string password) => SubmitSecret(password);
+
+    private bool SubmitSecret(string secret)
     {
         TaskCompletionSource<string>? tcs;
         lock (_stateLock)
@@ -64,8 +71,10 @@ public sealed class AirPlayCastingDevice : CastingDevice
             if (tcs == null) return false;
             _pinTcs = null;
         }
-        return tcs.TrySetResult(pin.Trim());
+        return tcs.TrySetResult(secret);
     }
+
+    public override bool CanSetVolume => true;
 
     public override void Start()
     {
@@ -145,39 +154,148 @@ public sealed class AirPlayCastingDevice : CastingDevice
         }
     }
 
-    /// <summary>Pairs (transiently or with a PIN) and opens a fresh AirPlay session.</summary>
+    /// <summary>Pairs (transiently, with a PIN or with a password) and opens a fresh AirPlay session.</summary>
     private async Task<(AirPlayConnection Connection, AirPlaySession Session)> EstablishAsync(string host, int port, CancellationToken ct)
     {
-        var credentials = _credentials.Get(DeviceInfo.Id);
-        AirPlayConnection? connection = null;
-        if (credentials != null)
+        bool removedStaleCredentials = false;
+        while (true)
         {
+            var credentials = _credentials.Get(DeviceInfo.Id);
+            AirPlayConnection? connection = null;
+            bool usedStoredCredentials = false;
+            if (credentials != null)
+            {
+                try
+                {
+                    connection = await AirPlayPairing.ConnectVerifiedAsync(host, port, credentials, ct);
+                    usedStoredCredentials = true;
+                }
+                catch (AirPlayPairingException ex) when (ex.CredentialsRejected)
+                {
+                    Logger.i(nameof(AirPlayCastingDevice), $"Receiver rejected stored pairing for {DeviceInfo.Name}, pairing again");
+                    _credentials.Remove(DeviceInfo.Id);
+                    credentials = null;
+                }
+            }
+            if (connection == null)
+            {
+                if (IsAccessRestricted(DeviceInfo))
+                    throw new AirPlayPairingException("This AirPlay receiver only allows its owner's Apple devices.");
+                if (RequiresPassword(DeviceInfo))
+                {
+                    credentials = await PairWithPasswordAsync(host, port, ct);
+                    connection = await AirPlayPairing.ConnectVerifiedAsync(host, port, credentials, ct);
+                }
+                else
+                {
+                    try
+                    {
+                        connection = await AirPlayPairing.ConnectTransientVerifiedAsync(host, port, ct);
+                    }
+                    catch (AirPlayPairingException ex)
+                    {
+                        Logger.i(nameof(AirPlayCastingDevice), $"Receiver refused transient pairing ({ex.Message}), using PIN pairing");
+                        try
+                        {
+                            credentials = await PairAsync(host, port, ct);
+                            connection = await AirPlayPairing.ConnectVerifiedAsync(host, port, credentials, ct);
+                        }
+                        catch
+                        {
+                            try { connection?.Dispose(); } catch { }
+                            throw;
+                        }
+                    }
+                }
+            }
             try
             {
-                connection = await AirPlayPairing.ConnectVerifiedAsync(host, port, credentials, ct);
+                var session = await AirPlaySession.OpenAsync(connection, host, _identity, ct);
+                return (connection, session);
             }
-            catch (AirPlayPairingException ex) when (ex.CredentialsRejected)
+            catch (AirPlayProtocolException ex) when (usedStoredCredentials && !removedStaleCredentials
+                && (ex.Message.Contains("401") || ex.Message.Contains("403") || ex.Message.Contains("470")))
             {
-                Logger.i(nameof(AirPlayCastingDevice), $"Receiver rejected stored pairing for {DeviceInfo.Name}, pairing again");
+                try { connection.Dispose(); } catch { }
                 _credentials.Remove(DeviceInfo.Id);
-                credentials = null;
+                removedStaleCredentials = true;
+                Logger.i(nameof(AirPlayCastingDevice), "Receiver rejected stored AirPlay credentials during SETUP, pairing again");
+            }
+            catch
+            {
+                try { connection.Dispose(); } catch { }
+                throw;
             }
         }
-        if (connection == null)
+    }
+
+    private static bool IsAccessRestricted(CastingDeviceInfo info)
+    {
+        var txt = info.TxtRecords;
+        if (txt == null) return false;
+        if (txt.TryGetValue("act", out var act) && act.Trim() == "2") return true;
+        if (txt.TryGetValue("acl", out var acl) && acl.Trim() == "1") return true;
+        return false;
+    }
+
+    private static bool RequiresPassword(CastingDeviceInfo info)
+    {
+        var txt = info.TxtRecords;
+        if (txt == null) return false;
+        if (txt.TryGetValue("pw", out var pw) && pw.Equals("true", StringComparison.OrdinalIgnoreCase)) return true;
+        foreach (var key in new[] { "flags", "sf" })
         {
+            if (txt.TryGetValue(key, out var raw) && TryParseTxtFlags(raw, out var flags) && (flags & 0x80) != 0)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool TryParseTxtFlags(string value, out long flags)
+    {
+        flags = 0;
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        value = value.Trim();
+        if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            return long.TryParse(value[2..], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out flags);
+        return long.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out flags);
+    }
+
+    private async Task<AirPlayCredentials> PairWithPasswordAsync(string host, int port, CancellationToken ct)
+    {
+        int attempt = 0;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            attempt++;
+            using var pairing = await AirPlayPairing.StartPasswordPairingAsync(host, port, ct);
+            if (_stopped || ct.IsCancellationRequested) throw new OperationCanceledException(ct);
+
+            var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_stateLock)
+            {
+                if (_stopped || _disposed) throw new OperationCanceledException(ct);
+                _pinTcs = tcs;
+            }
+            PasswordRequested?.Invoke(attempt > 1);
+            string password;
+            using (ct.Register(() => { lock (_stateLock) { if (ReferenceEquals(_pinTcs, tcs)) _pinTcs = null; } tcs.TrySetCanceled(); }))
+            {
+                password = await tcs.Task;
+            }
             try
             {
-                connection = await AirPlayPairing.ConnectTransientVerifiedAsync(host, port, ct);
+                var credentials = await pairing.FinishAsync(DeviceInfo.Id, password, ct);
+                credentials.Password = password;
+                _credentials.Save(credentials);
+                PinCompleted?.Invoke();
+                return credentials;
             }
-            catch (AirPlayPairingException ex)
+            catch (AirPlayPairingException ex) when (ex.PinRejected && attempt < 5 && !ct.IsCancellationRequested)
             {
-                Logger.i(nameof(AirPlayCastingDevice), $"Receiver refused transient pairing ({ex.Message}), using PIN pairing");
-                credentials = await PairAsync(host, port, ct);
-                connection = await AirPlayPairing.ConnectVerifiedAsync(host, port, credentials, ct);
+                Logger.i(nameof(AirPlayCastingDevice), "AirPlay password rejected, requesting it again");
             }
         }
-        var session = await AirPlaySession.OpenAsync(connection, host, _identity, ct);
-        return (connection, session);
     }
 
     private void AttachSession(AirPlaySession session)
@@ -188,6 +306,8 @@ public sealed class AirPlayCastingDevice : CastingDevice
         session.RateChanged += rate => { if (ReferenceEquals(_session, session)) OnSessionRate(rate); };
         session.MediaEnded += () => { if (ReferenceEquals(_session, session)) OnSessionMediaEnded(); };
         session.ErrorReceived += msg => Logger.w(nameof(AirPlayCastingDevice), $"AirPlay receiver error: {msg}");
+        session.VolumeChanged += volume => { if (ReferenceEquals(_session, session)) OnSessionVolume(volume); };
+        session.RemoteCommandReceived += command => { if (ReferenceEquals(_session, session)) RemoteCommandReceived?.Invoke(command.ToString()); };
         session.Disconnected += ex => OnSessionDisconnected(session, ex);
     }
 
@@ -316,6 +436,14 @@ public sealed class AirPlayCastingDevice : CastingDevice
         _lastRate = rate;
         Logger.v(nameof(AirPlayCastingDevice), $"AirPlay rate: {rate}");
         PlaybackState.SetSpeed(rate);
+        if (rate <= 0 && PlaybackState.IsPlaying)
+            PlaybackState.SetIsPlaying(false);
+    }
+    private void OnSessionVolume(double volume)
+    {
+        volume = Math.Clamp(volume, 0.0, 1.0);
+        if (Math.Abs(PlaybackState.Volume - volume) > 0.001)
+            PlaybackState.SetVolume(volume);
     }
     private void OnSessionMediaEnded()
     {
@@ -529,6 +657,32 @@ public sealed class AirPlayCastingDevice : CastingDevice
         }
     }
 
+    public override async Task ChangeVolumeAsync(double volume, CancellationToken cancellationToken = default)
+    {
+        await _operationLock.WaitAsync(cancellationToken);
+        try
+        {
+            volume = Math.Clamp(volume, 0.0, 1.0);
+            var session = _session;
+            if (session == null || ConnectionState.State != CastConnectionState.Connected)
+            {
+                PlaybackState.SetVolume(volume);
+                return;
+            }
+            bool accepted = false;
+            try { accepted = await session.SetVolumeAsync(volume, cancellationToken); }
+            catch (Exception ex) { Logger.v(nameof(AirPlayCastingDevice), $"AirPlay set volume failed: {ex.Message}"); }
+            double? actual = null;
+            try { actual = await session.GetVolumeAsync(cancellationToken); }
+            catch { }
+            PlaybackState.SetVolume(actual ?? (accepted ? volume : PlaybackState.Volume));
+        }
+        finally
+        {
+            _operationLock.Release();
+        }
+    }
+
     public override async Task MediaStopAsync(CancellationToken cancellationToken = default)
     {
         await _operationLock.WaitAsync(cancellationToken);
@@ -559,10 +713,6 @@ public sealed class AirPlayCastingDevice : CastingDevice
             _operationLock.Release();
         }
     }
-
-    public override Task ChangeVolumeAsync(double volume, CancellationToken cancellationToken = default) =>
-        Task.CompletedTask; // TV volume cannot be set over AirPlay
-
 
     private static int ParseSubtitleIndex(string url)
     {

@@ -1696,6 +1696,32 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
         }
     };
 
+    createEffect(on(() => casting?.activeDevice.remoteCommand(), async (remote) => {
+        if (!remote || !isCasting()) return;
+        switch (remote.command) {
+            case "PlayPause":
+                await togglePlay();
+                break;
+            case "Play":
+                if (!casting?.activeDevice.isPlaying())
+                    await CastingBackend.mediaResume();
+                break;
+            case "Pause":
+                if (casting?.activeDevice.isPlaying())
+                    await CastingBackend.mediaPause();
+                break;
+            case "Next":
+                props.onNextVideo?.();
+                break;
+            case "Previous":
+                props.onPreviousVideo?.();
+                break;
+            case "Back":
+                casting?.actions.disconnect();
+                break;
+        }
+    }, { defer: true }));
+
     const handleMouseMove = (e: MouseEvent) => {
         showControls();
     };
@@ -1886,6 +1912,36 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
                     <img src={props.source?.thumbnailUrl} onLoad={(ev) => { setThumbnailDimensions({ width: ev.currentTarget.naturalWidth, height: ev.currentTarget.naturalHeight }); }} referrerPolicy='no-referrer' />
                 </Show>
             </div>
+
+            <Show when={isCasting() && casting?.activeDevice.preparationProgress() !== undefined}>
+                <div class={styles.loader} style={{
+                    "z-index": "5",
+                    "background": "rgba(0,0,0,0.72)",
+                    "color": "#FFF",
+                    "flex-direction": "column",
+                    "gap": "12px",
+                    "padding": "24px",
+                    "text-align": "center"
+                }}>
+                    <CircleLoader />
+                    <div style={{"font-size": "18px", "font-weight": "600"}}>
+                        Preparing video for casting
+                        {(casting?.activeDevice.preparationProgress() ?? -1) >= 0
+                            ? ` — ${Math.round((casting?.activeDevice.preparationProgress() ?? 0) * 100)}%`
+                            : "…"}
+                    </div>
+                    <Show when={(casting?.activeDevice.preparationProgress() ?? -1) >= 0}>
+                        <div style={{"width": "280px", "height": "4px", "background": "rgba(255,255,255,0.25)", "border-radius": "2px", "overflow": "hidden"}}>
+                            <div style={{
+                                "height": "100%",
+                                "width": `${Math.round((casting?.activeDevice.preparationProgress() ?? 0) * 100)}%`,
+                                "background": "#FFF",
+                                "transition": "width 0.2s linear"
+                            }} />
+                        </div>
+                    </Show>
+                </div>
+            </Show>
 
             <div
                 classList={{
