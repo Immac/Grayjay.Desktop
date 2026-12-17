@@ -1,5 +1,6 @@
 using System.Net;
 using Grayjay.ClientServer.Casting;
+using Grayjay.ClientServer.Casting.AirPlay;
 using Grayjay.ClientServer.Store;
 using Grayjay.ClientServer.Sabr.Cast;
 
@@ -11,6 +12,8 @@ public class StateCasting : IDisposable
 {
     private readonly FCast.SenderSDK.CastContext _context = new();
     private readonly HashSet<CastingDevice> _ownedDevices = new();
+    private readonly AirPlayCredentialStore _airplayCredentials;
+    private readonly AirPlayDiscovery _airplayDiscovery;
     private bool _started;
     private bool _disposed;
     private static readonly Lazy<bool> SdkLogging = new(() =>
@@ -27,7 +30,7 @@ public class StateCasting : IDisposable
         .WithBackup();
 
     public List<CastingDeviceInfo> PinnedDevices => _pinnedDevices.GetObjects()
-        .Where(dev => dev.Type is CastProtocolType.Chromecast or CastProtocolType.FCast)
+        .Where(dev => dev.Type is CastProtocolType.Chromecast or CastProtocolType.FCast or CastProtocolType.Airplay)
         .ToList();
     public List<CastingDevice> DiscoveredDevices
     {
@@ -76,6 +79,18 @@ public class StateCasting : IDisposable
         }
 
         _broadcastDevicesDebouncer = new Debouncer(TimeSpan.FromSeconds(1), BroadcastDiscoveredDevices);
+
+        try
+        {
+            _airplayCredentials = new AirPlayCredentialStore(Path.Combine(StateApp.GetAppDirectory().FullName, "airplayCredentials.json"));
+        }
+        catch (Exception e)
+        {
+            Logger.w(nameof(StateCasting), "Failed to initialize AirPlay credential store", e);
+            _airplayCredentials = new AirPlayCredentialStore();
+        }
+        _airplayDiscovery = new AirPlayDiscovery();
+        _airplayDiscovery.Updated += HandleAirPlayDevicesUpdated;
 
         GrayjayServer.Instance.WebSocket.OnNewClient += (c) =>
         {
@@ -232,7 +247,12 @@ public class StateCasting : IDisposable
         lock (_castingDeviceLock)
         {
             if (_activeDevice != device || _disposed) return;
-            if (state == CastConnectionState.Disconnected)
+            // An AirPlay receiver drops idle sessions after playback ends. Keep the selected
+            // casting target so the next video (or replay) reconnects and casts instead of
+            // silently falling back to local playback. An explicit Disconnect still clears it.
+            var keepForReconnect = state == CastConnectionState.Disconnected
+                && device is AirPlayCastingDevice airplay && airplay.HasCastedMedia;
+            if (state == CastConnectionState.Disconnected && !keepForReconnect)
                 Disconnect();
         }
         StateChanged?.Invoke(state);
@@ -265,7 +285,7 @@ public class StateCasting : IDisposable
 
     public void Connect(CastingDevice castingDevice)
     {
-        if (ActiveDevice == castingDevice)
+        if (ActiveDevice == castingDevice && castingDevice.ConnectionState.State != CastConnectionState.Disconnected)
             return;
 
         try
@@ -325,6 +345,7 @@ public class StateCasting : IDisposable
         }
 
         UmpCasting.Stop();
+        _ = BroadcastPinRequiredClear();
         ActiveDeviceChanged?.Invoke(null);
 
         Task.Run(async () =>
@@ -365,8 +386,95 @@ public class StateCasting : IDisposable
                 _broadcastDevicesDebouncer.Call();
             };
             _context.StartDiscovery(handler);
+            _airplayDiscovery.Start();
             _started = true;
         }
+    }
+
+    private void HandleAirPlayDevicesUpdated(List<CastingDeviceInfo> devices)
+    {
+        try
+        {
+            lock (_castingDeviceLock)
+            {
+                if (_disposed) return;
+                var ids = new HashSet<string>(devices.Select(d => d.Id), StringComparer.OrdinalIgnoreCase);
+                foreach (var stale in _castingDevices
+                    .Where(kv => kv.Value.DeviceInfo.Type == CastProtocolType.Airplay && !ids.Contains(kv.Key))
+                    .Select(kv => kv.Key).ToList())
+                {
+                    if (_castingDevices.TryGetValue(stale, out var dev))
+                    {
+                        // Keep the selected target alive while it is briefly missing from mDNS
+                        // (e.g. the TV going to standby). Its refreshed endpoint will arrive
+                        // when it re-advertises, and lazy reconnect uses the updated address.
+                        if (ReferenceEquals(dev, _activeDevice))
+                            continue;
+                        Logger.d(nameof(StateCasting), $"AirPlay device removed: {dev.DeviceInfo.Name}");
+                        _castingDevices.Remove(stale);
+                        _ownedDevices.Remove(dev);
+                        dev.Dispose();
+                    }
+                }
+                foreach (var info in devices)
+                {
+                    if (_castingDevices.TryGetValue(info.Id, out var existing))
+                    {
+                        existing.DeviceInfo = info;
+                        if (_activeDevice is AirPlayCastingDevice activeAir && activeAir.DeviceInfo.Id == info.Id)
+                            activeAir.DeviceInfo = info;
+                    }
+                    else
+                    {
+                        Logger.d(nameof(StateCasting), $"AirPlay device discovered: {info.Name} ({string.Join(", ", info.Addresses)}:{info.Port})");
+                        var device = CreateAirPlayDevice(info);
+                        _castingDevices[info.Id] = device;
+                        _ownedDevices.Add(device);
+                    }
+                }
+            }
+            _broadcastDevicesDebouncer.Call();
+        }
+        catch (Exception e)
+        {
+            Logger.w(nameof(StateCasting), "Failed to update AirPlay devices", e);
+        }
+    }
+
+    private AirPlayCastingDevice CreateAirPlayDevice(CastingDeviceInfo info)
+    {
+        var device = new AirPlayCastingDevice(info, _airplayCredentials);
+        device.PinRequested += retry => _ = BroadcastPinRequired(device, retry);
+        device.PinCompleted += () => _ = BroadcastPinRequiredClear();
+        return device;
+    }
+
+    private async Task BroadcastPinRequired(AirPlayCastingDevice device, bool retry)
+    {
+        try
+        {
+            await GrayjayServer.Instance.WebSocket.Broadcast(new { name = device.DeviceInfo.Name, retry }, "activeDevicePinRequired");
+        }
+        catch (Exception e)
+        {
+            Logger.w(nameof(StateCasting), "Failed to broadcast AirPlay PIN request", e);
+        }
+    }
+
+    private async Task BroadcastPinRequiredClear()
+    {
+        try
+        {
+            await GrayjayServer.Instance.WebSocket.Broadcast((object?)null, "activeDevicePinRequired");
+        }
+        catch { }
+    }
+
+    public bool SubmitPin(string pin)
+    {
+        if (ActiveDevice is AirPlayCastingDevice airplay)
+            return airplay.SubmitPin(pin);
+        return false;
     }
 
     private void UpdateDiscoveredDevice(FCast.SenderSDK.DeviceInfo info)
@@ -400,6 +508,7 @@ public class StateCasting : IDisposable
             _ownedDevices.Clear();
             _castingDevices.Clear();
         }
+        try { _airplayDiscovery.Dispose(); } catch { }
         try
         {
             foreach (var device in devices) device.Dispose();
@@ -424,6 +533,16 @@ public class StateCasting : IDisposable
     }
 
     public CastingDevice CreateDevice(CastingDeviceInfo info) {
+        if (info.Type == CastProtocolType.Airplay)
+        {
+            lock (_castingDeviceLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                var airplayDevice = CreateAirPlayDevice(info);
+                _ownedDevices.Add(airplayDevice);
+                return airplayDevice;
+            }
+        }
         FCast.SenderSDK.ProtocolType protoType = info.Type switch
         {
             CastProtocolType.Chromecast => FCast.SenderSDK.ProtocolType.Chromecast,

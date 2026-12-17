@@ -63,6 +63,7 @@ interface VideoProps {
     video?: IPlatformVideoDetails,
     source?: SourceSelected;
     sourceQuality?: number;
+    sourceQualityHeight?: number;
     onPlayerQualityChanged?: (level: number) => void;
     umpVideoKey?: string;
     umpAudioKey?: string;
@@ -119,6 +120,7 @@ export type VideoPlayerViewHandle = {
     toggleFullscreen: () => void;
     seek(time: Duration): Promise<void>;
     getPosition(): Duration | undefined;
+    changeCastQuality: (height?: number) => void;
 };
 
 function absoluteUrl(relativeUrl: string): string {
@@ -317,6 +319,7 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
         resumePosition: Duration;
         duration: Duration;
         title?: string;
+        qualityHeight?: number;
     };
 
     const [pendingCastLoad, setPendingCastLoad] = createSignal<CastLoadRequest | null>(null);
@@ -375,7 +378,8 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
                 source,
                 resumePosition,
                 duration: untrack(duration),
-                title: props.video?.name
+                title: props.video?.name,
+                qualityHeight: props.sourceQualityHeight
             });
             return;
         }
@@ -442,7 +446,8 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
                     source: s,
                     resumePosition: lastLocalPositionBeforeCast,
                     duration: untrack(duration),
-                    title: props.video?.name
+                    title: props.video?.name,
+                    qualityHeight: props.sourceQualityHeight
                 });
             }
         } else {
@@ -997,6 +1002,31 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
         startSource(sourceUrl, mediaType, shouldResume, startTime, drm, currentVolume, helper);
     };
 
+    const applyHlsSourceQuality = () => {
+        if (!hlsPlayer) return;
+        const qualityIndex = props.sourceQuality;
+        const wantedHeight = props.sourceQualityHeight;
+        if (qualityIndex === undefined || qualityIndex < 0 || !wantedHeight || wantedHeight <= 0) {
+            hlsPlayer.currentLevel = -1;
+            return;
+        }
+        const levels: any[] = hlsPlayer.levels ?? [];
+        if (levels.length === 0) return;
+        let levelIndex = levels.findIndex((l: any) => l?.height === wantedHeight);
+        if (levelIndex < 0) {
+            let bestDistance = Number.MAX_SAFE_INTEGER;
+            levels.forEach((l: any, i: number) => {
+                const h = l?.height ?? 0;
+                if (h > 0 && Math.abs(h - wantedHeight) < bestDistance) {
+                    bestDistance = Math.abs(h - wantedHeight);
+                    levelIndex = i;
+                }
+            });
+        }
+        if (levelIndex >= 0 && levelIndex < levels.length)
+            hlsPlayer.currentLevel = levelIndex;
+    };
+
     const startSource = (sourceUrl: string | undefined, mediaType: string | undefined, shouldResume: boolean | undefined, startTime: Duration | undefined, drm: ISourceDrm | undefined, currentVolume: number, helper: boolean) => {
         setProtectedPlaybackMessage(undefined);
         if (sourceUrl && mediaType && videoElement) {
@@ -1387,6 +1417,9 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
                     }
                 });*/
 
+                hlsPlayer.on(Hls.Events.MANIFEST_PARSED, function () {
+                    applyHlsSourceQuality();
+                });
                 hlsPlayer.on(Hls.Events.LEVEL_SWITCHING, function (eventName, data) {
                     console.log("Player changed level to: " + data.level);
                     if(props.onPlayerQualityChanged)
@@ -1526,12 +1559,11 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
     createEffect(async () => {
         await changeSourceToSetSource(props.source);
     });
-    createEffect(()=>{
+    createEffect(() => {
         const newLevel = props.sourceQuality;
-        console.log("Source Quality changed: " + newLevel);
-        if(hlsPlayer) {
-            hlsPlayer!.currentLevel = newLevel && newLevel >= 0 && newLevel < hlsPlayer!.levels.length ? (hlsPlayer!.levels.length - newLevel) : -1;
-        }
+        const newHeight = props.sourceQualityHeight;
+        console.log("Source Quality changed: " + newLevel + " (" + newHeight + "p)");
+        applyHlsSourceQuality();
     });
     createEffect(() => {
         const key = props.umpVideoKey;
@@ -1610,7 +1642,20 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
             toggleMute: toggleVolume,
             seek,
             getPosition: () => videoElement && Number.isFinite(videoElement.currentTime)
-                ? Duration.fromMillis(videoElement.currentTime * 1000) : undefined
+                ? Duration.fromMillis(videoElement.currentTime * 1000) : undefined,
+            changeCastQuality: (height?: number) => {
+                if (!untrack(isCasting)) return;
+                const s = untrack(props.source);
+                if (!s) return;
+                setPendingCastLoad({
+                    tag: uuidv4(),
+                    source: { ...s },
+                    resumePosition: untrack(position),
+                    duration: untrack(duration),
+                    title: untrack(() => props.video?.name),
+                    qualityHeight: height && height > 0 ? height : undefined
+                });
+            }
         });
     });
 
@@ -1766,10 +1811,12 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
         async ([castingNow, state, req, inFlight]) => {
             if (inFlight) return;
             if (!castingNow) return;
-            if (state !== CastConnectionState.Connected) return;
+            // A Disconnected device here means the selected cast target was remembered after an
+            // idle receiver disconnect; MediaLoad reconnects it before loading the new video.
+            if (state !== CastConnectionState.Connected && state !== CastConnectionState.Disconnected) return;
             if (!req) return;
 
-            const key = `${req.tag}|${req.source.url}|${req.source.video}|${req.source.audio}|${req.source.subtitle}|${req.resumePosition.toMillis()}`;
+            const key = `${req.tag}|${req.source.url}|${req.source.video}|${req.source.audio}|${req.source.subtitle}|${req.resumePosition.toMillis()}|${req.qualityHeight ?? -1}`;
             if (key === lastLoadedCastKey) return;
             casting.actions.close();
             const deviceId = casting.activeDevice.device()?.id;
@@ -1791,7 +1838,8 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
                         sourceSelected: source,
                         speed: await getDefaultPlaybackSpeed(),
                         tag: req.tag,
-                        title: req.title
+                        title: req.title,
+                        videoQualityHeight: req.qualityHeight
                     });
                 }
                 if (casting.activeDevice.device()?.id !== deviceId) return;

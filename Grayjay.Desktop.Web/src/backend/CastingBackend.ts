@@ -26,6 +26,10 @@ export abstract class CastingBackend {
         await Backend.GET("/casting/Connect?id=" + encodeURIComponent(id));
     }
 
+    static async enterPin(pin: string): Promise<void> {
+        await Backend.GET("/casting/EnterPin?pin=" + encodeURIComponent(pin));
+    }
+
     static async disconnect(): Promise<void> {
         await Backend.GET("/casting/Disconnect");
     }
@@ -58,7 +62,7 @@ export abstract class CastingBackend {
         await Backend.GET("/casting/MediaResume");
     }
 
-    static async mediaLoad(obj: { streamType: string, resumePosition: Duration, duration: Duration, sourceSelected: SourceSelected, speed?: number, tag?: string, title?: string }): Promise<void> {
+    static async mediaLoad(obj: { streamType: string, resumePosition: Duration, duration: Duration, sourceSelected: SourceSelected, speed?: number, tag?: string, title?: string, videoQualityHeight?: number }): Promise<void> {
         await Backend.GET(`/casting/MediaLoad?streamType=${encodeURIComponent(obj.streamType)}` +
             `&resumePosition=${encodeURIComponent(obj.resumePosition.as("seconds"))}` +
             `&duration=${encodeURIComponent(obj.duration.as("seconds"))}` +
@@ -70,6 +74,7 @@ export abstract class CastingBackend {
             `&audioIsLocal=${encodeURIComponent(obj.sourceSelected.audioIsLocal)}` + 
             `&subtitleIsLocal=${encodeURIComponent(obj.sourceSelected.subtitleIsLocal)}` + 
             `&thumbnailUrl=${encodeURIComponent(obj.sourceSelected.thumbnailUrl)}` +
+            `&videoQualityHeight=${encodeURIComponent(obj.videoQualityHeight && obj.videoQualityHeight > 0 ? obj.videoQualityHeight : -1)}` +
             (obj.speed ? `&speed=${encodeURIComponent(obj.speed!)}` : "") +
             (obj.tag ? `&tag=${encodeURIComponent(obj.tag!)}` : "") +
             (obj.title ? `&title=${encodeURIComponent(obj.title!)}` : ""));

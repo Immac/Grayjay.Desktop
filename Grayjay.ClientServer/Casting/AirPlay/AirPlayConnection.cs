@@ -1,0 +1,267 @@
+using System.Net.Sockets;
+using System.Text;
+
+namespace Grayjay.ClientServer.Casting.AirPlay;
+
+/// <summary>A parsed HTTP or RTSP message (request or response) on an AirPlay connection.</summary>
+public sealed class WireMessage
+{
+    public bool IsResponse;
+    public string Protocol = "RTSP/1.0";
+    public string Method = "";
+    public string Target = "";
+    public int Status;
+    public string Reason = "";
+    public Dictionary<string, string> Headers = new(StringComparer.OrdinalIgnoreCase);
+    public byte[] Body = Array.Empty<byte>();
+
+    public string Header(string name) => Headers.TryGetValue(name, out var v) ? v : "";
+}
+
+public sealed class AirPlayHttpResponse
+{
+    public int Status;
+    public Dictionary<string, string> Headers = new(StringComparer.OrdinalIgnoreCase);
+    public byte[] Body = Array.Empty<byte>();
+}
+
+/// <summary>Byte stream with the HAP frame cipher layered on it plus HTTP/RTSP message framing.</summary>
+internal sealed class HapStream
+{
+    private readonly Stream _stream;
+    private readonly HapCrypto.HapSession? _session;
+    private byte[] _plain = Array.Empty<byte>();
+
+    public Stream RawStream => _stream;
+    public bool HasSession => _session != null;
+
+    public HapStream(Stream stream, HapCrypto.HapSession? session = null)
+    {
+        _stream = stream;
+        _session = session;
+    }
+
+    public async Task WriteAsync(byte[] plaintext, CancellationToken ct)
+    {
+        var bytes = _session?.Encrypt(plaintext) ?? plaintext;
+        await _stream.WriteAsync(bytes, 0, bytes.Length, ct);
+        await _stream.FlushAsync(ct);
+    }
+
+    private async Task<bool> FillAsync(CancellationToken ct)
+    {
+        var raw = new byte[8192];
+        int n = await _stream.ReadAsync(raw, 0, raw.Length, ct);
+        if (n <= 0)
+            return false;
+        var chunk = new byte[n];
+        Buffer.BlockCopy(raw, 0, chunk, 0, n);
+        var decrypted = _session?.Decrypt(chunk) ?? chunk;
+        if (decrypted.Length > 0)
+        {
+            var merged = new byte[_plain.Length + decrypted.Length];
+            Buffer.BlockCopy(_plain, 0, merged, 0, _plain.Length);
+            Buffer.BlockCopy(decrypted, 0, merged, _plain.Length, decrypted.Length);
+            _plain = merged;
+        }
+        return true;
+    }
+
+    /// <summary>Reads one complete message; returns null when the stream was closed cleanly.</summary>
+    public async Task<WireMessage?> ReadMessageAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            if (TryExtract(out var message, out int consumed))
+            {
+                _plain = _plain.AsSpan(consumed).ToArray();
+                return message;
+            }
+            if (!await FillAsync(ct))
+                return null;
+        }
+    }
+
+    private bool TryExtract(out WireMessage? message, out int consumed)
+    {
+        message = null;
+        consumed = 0;
+        int headerEnd = IndexOf(_plain, "\r\n\r\n"u8.ToArray());
+        if (headerEnd < 0)
+            return false;
+        var headText = Encoding.Latin1.GetString(_plain, 0, headerEnd);
+        var lines = headText.Split("\r\n");
+        var startParts = lines[0].Split(' ');
+        var msg = new WireMessage();
+        bool firstIsResponse = startParts.Length >= 2 && (startParts[0].StartsWith("RTSP/") || startParts[0].StartsWith("HTTP/"));
+        if (firstIsResponse)
+        {
+            msg.IsResponse = true;
+            msg.Protocol = startParts[0];
+            msg.Status = int.TryParse(startParts[1], out var st) ? st : 0;
+            msg.Reason = startParts.Length > 2 ? string.Join(" ", startParts[2..]) : "";
+        }
+        else
+        {
+            msg.IsResponse = false;
+            msg.Method = startParts.Length > 0 ? startParts[0] : "";
+            msg.Target = startParts.Length > 1 ? startParts[1] : "";
+            msg.Protocol = startParts.Length > 2 ? startParts[2] : "RTSP/1.0";
+        }
+        for (int i = 1; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            int idx = line.IndexOf(':');
+            if (idx <= 0) continue;
+            msg.Headers[line[..idx].Trim()] = line[(idx + 1)..].Trim();
+        }
+        int contentLength = 0;
+        if (msg.Headers.TryGetValue("content-length", out var cl))
+            int.TryParse(cl, out contentLength);
+        int total = headerEnd + 4 + contentLength;
+        if (_plain.Length < total)
+            return false;
+        msg.Body = _plain.AsSpan(headerEnd + 4, contentLength).ToArray();
+        message = msg;
+        consumed = total;
+        return true;
+    }
+
+    private static int IndexOf(byte[] haystack, byte[] needle)
+    {
+        if (needle.Length == 0 || haystack.Length < needle.Length) return -1;
+        for (int i = 0; i <= haystack.Length - needle.Length; i++)
+        {
+            bool match = true;
+            for (int j = 0; j < needle.Length; j++)
+            {
+                if (haystack[i + j] != needle[j]) { match = false; break; }
+            }
+            if (match) return i;
+        }
+        return -1;
+    }
+}
+
+/// <summary>A connection to an AirPlay receiver's control port, with HAP encryption after pair-verify.</summary>
+public sealed class AirPlayConnection : IDisposable
+{
+    private readonly TcpClient _tcp;
+    private readonly NetworkStream _netStream;
+    private HapStream _stream;
+    private int _cseq;
+    private readonly string _dacpId = $"{Random.Shared.NextInt64():X}";
+    private readonly int _activeRemote = Random.Shared.Next();
+    private bool _disposed;
+
+    public string LocalAddress { get; }
+    public string RemoteAddress { get; }
+    public byte[]? SharedSecret { get; internal set; }
+    public string DefaultUserAgent { get; set; } = "AirPlay/550.10";
+    public string ClientName { get; set; } = "Grayjay Desktop";
+
+    private AirPlayConnection(TcpClient tcp)
+    {
+        _tcp = tcp;
+        _netStream = tcp.GetStream();
+        _stream = new HapStream(_netStream);
+        var local = tcp.Client.LocalEndPoint as System.Net.IPEndPoint;
+        var remote = tcp.Client.RemoteEndPoint as System.Net.IPEndPoint;
+        var localAddr = local?.Address;
+        if (localAddr != null && localAddr.IsIPv4MappedToIPv6)
+            localAddr = localAddr.MapToIPv4();
+        var remoteAddr = remote?.Address;
+        if (remoteAddr != null && remoteAddr.IsIPv4MappedToIPv6)
+            remoteAddr = remoteAddr.MapToIPv4();
+        LocalAddress = localAddr?.ToString() ?? "0.0.0.0";
+        RemoteAddress = remoteAddr?.ToString() ?? "";
+    }
+
+    public static async Task<AirPlayConnection> ConnectAsync(string host, int port, CancellationToken ct)
+    {
+        var tcp = new TcpClient { NoDelay = true };
+        try
+        {
+            await tcp.ConnectAsync(host, port, ct);
+            return new AirPlayConnection(tcp);
+        }
+        catch
+        {
+            tcp.Dispose();
+            throw;
+        }
+    }
+
+    internal void EnableEncryption(byte[] writeKey, byte[] readKey)
+    {
+        _stream = new HapStream(_netStream, new HapCrypto.HapSession(writeKey, readKey));
+    }
+
+    public async Task<AirPlayHttpResponse> RequestAsync(
+        string method,
+        string target,
+        string protocol = "RTSP/1.0",
+        Dictionary<string, string>? headers = null,
+        byte[]? body = null,
+        string? contentType = null,
+        CancellationToken ct = default,
+        int timeoutMs = 15000)
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(AirPlayConnection));
+        var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["CSeq"] = (++_cseq).ToString(),
+            ["DACP-ID"] = _dacpId,
+            ["Active-Remote"] = _activeRemote.ToString(),
+            ["Client-Instance"] = _dacpId,
+            ["User-Agent"] = DefaultUserAgent,
+            ["X-Apple-Client-Name"] = ClientName,
+        };
+        if (headers != null)
+        {
+            foreach (var kv in headers)
+                h[kv.Key] = kv.Value;
+        }
+        if (contentType != null)
+            h["Content-Type"] = contentType;
+        h["Content-Length"] = (body?.Length ?? 0).ToString();
+
+        var sb = new StringBuilder();
+        sb.Append(method).Append(' ').Append(target).Append(' ').Append(protocol).Append("\r\n");
+        foreach (var kv in h)
+            sb.Append(kv.Key).Append(": ").Append(kv.Value).Append("\r\n");
+        sb.Append("\r\n");
+        var headBytes = Encoding.UTF8.GetBytes(sb.ToString());
+        var requestBytes = new byte[headBytes.Length + (body?.Length ?? 0)];
+        Buffer.BlockCopy(headBytes, 0, requestBytes, 0, headBytes.Length);
+        if (body != null && body.Length > 0)
+            Buffer.BlockCopy(body, 0, requestBytes, headBytes.Length, body.Length);
+
+        await _stream.WriteAsync(requestBytes, ct);
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeoutMs);
+        WireMessage? msg;
+        try
+        {
+            msg = await _stream.ReadMessageAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"{method} {target} timed out");
+        }
+        if (msg == null)
+            throw new IOException("Connection closed by receiver");
+        if (!msg.IsResponse)
+            throw new IOException($"Expected response but got '{msg.Method} {msg.Target}'");
+        return new AirPlayHttpResponse { Status = msg.Status, Headers = msg.Headers, Body = msg.Body };
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { _stream.RawStream.Dispose(); } catch { }
+        try { _tcp.Dispose(); } catch { }
+    }
+}

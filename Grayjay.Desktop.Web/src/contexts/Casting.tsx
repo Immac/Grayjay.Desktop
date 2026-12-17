@@ -45,6 +45,7 @@ export interface CastingContextValue {
         state: Accessor<CastConnectionState>,
         mediaItemEnd: Accessor<boolean>
     };
+    airplayPin: Accessor<{ name: string, retry: boolean } | undefined>;
     dialogState: Accessor<CastingDialogState>;
     discoveredDevices: Accessor<CastingDeviceInfo[]>;
     pinnedDevices: Accessor<CastingDeviceInfo[]>;
@@ -56,6 +57,7 @@ export interface CastingContextValue {
         disconnect: () => void;
         addPinnedDevice: (castingDeviceInfo: CastingDeviceInfo) => void;
         removePinnedDevice: (castingDeviceInfo: CastingDeviceInfo) => void;
+        enterPin: (pin: string) => void;
     }
 };
 
@@ -68,6 +70,7 @@ export const CastingProvider: ParentComponent<CastingContextProps> = (props) => 
     const [dialogState, setDialogState] = createSignal<CastingDialogState>(CastingDialogState.Closed);
     const [discoveredDevices, setDiscoveredDevices] = createSignal<CastingDeviceInfo[]>([]);
     const [pinnedDevices, setPinnedDevices] = createSignal<CastingDeviceInfo[]>([]);
+    const [airplayPin, setAirplayPin] = createSignal<{ name: string, retry: boolean }>();
 
     const [activeDevice, setActiveDevice] = createSignal<CastingDeviceInfo>();
     const [isPlaying, setIsPlaying] = createSignal(false);
@@ -123,8 +126,12 @@ export const CastingProvider: ParentComponent<CastingContextProps> = (props) => 
         await CastingBackend.removePinnedDevice(deviceInfo);
         setPinnedDevices(pinnedDevices().filter(v => v.id !== deviceInfo.id));
     };
+    const enterPin = async (pin: string) => {
+        await CastingBackend.enterPin(pin);
+    };
 
     const value: CastingContextValue = {
+        airplayPin,
         dialogState,
         discoveredDevices,
         pinnedDevices,
@@ -145,7 +152,8 @@ export const CastingProvider: ParentComponent<CastingContextProps> = (props) => 
             connect,
             disconnect,
             addPinnedDevice,
-            removePinnedDevice
+            removePinnedDevice,
+            enterPin
         }
     };
 
@@ -176,6 +184,7 @@ export const CastingProvider: ParentComponent<CastingContextProps> = (props) => 
         StateWebsocket.registerHandlerNew("activeDeviceSpeedChanged", (packet) => setSpeed(packet.payload), this);
         StateWebsocket.registerHandlerNew("activeDeviceStateChanged", (packet) => setState(packet.payload), this);
         StateWebsocket.registerHandlerNew("activeDeviceMediaItemEnded", (_) => setMediaItemEnd(v => !v), this);
+        StateWebsocket.registerHandlerNew("activeDevicePinRequired", (packet) => setAirplayPin(packet.payload ?? undefined), this);
         StateWebsocket.registerHandlerNew("discoveredDevicesUpdated", (packet) => setDiscoveredDevices(packet.payload), this);
     });
 
@@ -188,6 +197,7 @@ export const CastingProvider: ParentComponent<CastingContextProps> = (props) => 
         StateWebsocket.unregisterHandler("activeDeviceSpeedChanged", this);
         StateWebsocket.unregisterHandler("activeDeviceStateChanged", this);
         StateWebsocket.unregisterHandler("activeDeviceMediaItemEnded", this);
+        StateWebsocket.unregisterHandler("activeDevicePinRequired", this);
         StateWebsocket.unregisterHandler("discoveredDevicesUpdated", this);
     });
 

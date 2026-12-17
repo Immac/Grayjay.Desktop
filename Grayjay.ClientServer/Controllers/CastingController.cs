@@ -1,8 +1,11 @@
 ﻿using Grayjay.ClientServer.Casting;
+using Grayjay.ClientServer.Exceptions;
+using Grayjay.ClientServer.Models;
 using Grayjay.ClientServer.Proxy;
 using Grayjay.ClientServer.Sabr.Cast;
 using Grayjay.Engine.Models.Video.Sources;
 using Grayjay.ClientServer.States;
+using Grayjay.ClientServer.Transcoding;
 using Grayjay.Desktop.POC;
 using Microsoft.AspNetCore.Mvc;
 
@@ -59,6 +62,14 @@ namespace Grayjay.ClientServer.Controllers
         }
 
         [HttpGet]
+        public ActionResult EnterPin(string pin)
+        {
+            if (string.IsNullOrWhiteSpace(pin))
+                return BadRequest("Missing PIN.");
+            return StateCasting.Instance.SubmitPin(pin) ? Ok() : BadRequest("No AirPlay device is waiting for a PIN.");
+        }
+
+        [HttpGet]
         public IActionResult Disconnect()
         {
             UmpCasting.Stop();
@@ -104,11 +115,13 @@ namespace Grayjay.ClientServer.Controllers
         }
 
         [HttpGet]
-        public async Task<ActionResult> MediaLoad(string streamType, double resumePosition, double duration, int videoIndex, int audioIndex, int subtitleIndex, string? title, string thumbnailUrl, bool videoIsLocal = false, bool audioIsLocal = false, bool subtitleIsLocal = false, double? speed = null, CancellationToken cancellationToken = default, string? tag = null)
+        public async Task<ActionResult> MediaLoad(string streamType, double resumePosition, double duration, int videoIndex, int audioIndex, int subtitleIndex, string? title, string thumbnailUrl, bool videoIsLocal = false, bool audioIsLocal = false, bool subtitleIsLocal = false, double? speed = null, CancellationToken cancellationToken = default, string? tag = null, int videoQualityHeight = -1)
         {
             var activeDevice = StateCasting.Instance.ActiveDevice;
             if (activeDevice == null)
                 return BadRequest("No active device.");
+
+            this.State().DetailsState.VideoQualityHeight = videoQualityHeight > 0 ? videoQualityHeight : null;
 
             (var castVideo, _, _) = DetailsController.GetSources(this.State(), videoIndex, audioIndex, subtitleIndex, videoIsLocal, audioIsLocal, subtitleIsLocal);
             if (castVideo is UMPSource umpSource)
@@ -164,8 +177,74 @@ namespace Grayjay.ClientServer.Controllers
                 && (video.Container == "video/mp4" || video.Container == "video/webm");
             var castBase = $"http://{mediaAddress.ToUrlAddress()}:{GrayjayCastingServer.Instance.BaseUri!.Port}";
 
+            if (activeDevice.DeviceInfo.Type == CastProtocolType.Airplay
+                && (video is VideoUrlSource || video is LocalVideoSource)
+                && (audio == null || audio is AudioUrlSource || audio is LocalAudioSource))
+            {
+                static bool IsMp4Container(string? container, string expected)
+                    => string.Equals(container, expected, StringComparison.OrdinalIgnoreCase);
+                static bool IsSupportedVideoCodec(string? codec)
+                    => string.IsNullOrWhiteSpace(codec)
+                        || codec.StartsWith("avc1", StringComparison.OrdinalIgnoreCase)
+                        || codec.StartsWith("hvc1", StringComparison.OrdinalIgnoreCase)
+                        || codec.StartsWith("hev1", StringComparison.OrdinalIgnoreCase);
+                static bool IsSupportedAudioCodec(string? codec)
+                    => string.IsNullOrWhiteSpace(codec)
+                        || codec.StartsWith("mp4a", StringComparison.OrdinalIgnoreCase)
+                        || codec.StartsWith("ac-3", StringComparison.OrdinalIgnoreCase)
+                        || codec.StartsWith("ec-3", StringComparison.OrdinalIgnoreCase);
+
+                if (!IsMp4Container(video.Container, "video/mp4")
+                    || (audio != null && !IsMp4Container(audio.Container, "audio/mp4"))
+                    || !IsSupportedVideoCodec(video.Codec)
+                    || (audio != null && !IsSupportedAudioCodec(audio.Codec)))
+                {
+                    throw new DialogException(new ExceptionModel()
+                    {
+                        Title = "AirPlay cannot cast this source",
+                        Message = "AirPlay needs a combined MP4 stream with H.264/HEVC video and AAC audio. Please choose the video and audio sources in the Video Sources menu that use video/mp4 and audio/mp4 (for YouTube: the 'VisionOS ... video/mp4' and AAC audio entries).",
+                        CanRetry = false
+                    });
+                }
+
+                try
+                {
+                    var prepared = await LocalHls.PrepareAsync(state, video, audio, cancellationToken);
+                    var url = $"{castBase}/details/AirPlayHlsMaster?token={Uri.EscapeDataString(prepared.Token)}"
+                        + $"&subtitleIndex={(subtitle != null ? subtitleIndex : -1)}"
+                        + $"&subtitleIsLocal={(subtitleIsLocal ? "true" : "false")}"
+                        + $"&windowId={Uri.EscapeDataString(state.WindowID)}";
+                    Logger.i(nameof(CastingController), $"Prepared AirPlay HLS stream for '{title}' at {url}");
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await activeDevice.MediaLoadAsync(streamType, "application/vnd.apple.mpegurl", url,
+                        TimeSpan.FromSeconds(resumePosition), TimeSpan.FromSeconds(duration), title, thumbnailUrl, speed, cancellationToken);
+                    return;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Logger.w(nameof(CastingController), "AirPlay HLS preparation failed", ex);
+                    throw new DialogException(new ExceptionModel()
+                    {
+                        Title = "Could not prepare video for AirPlay",
+                        Message = ex.Message,
+                        CanRetry = true
+                    });
+                }
+            }
+
             async Task Load(DetailsController.SourceDescriptor descriptor)
             {
+                if (activeDevice.DeviceInfo.Type == CastProtocolType.Airplay && descriptor.Type.Contains("dash", StringComparison.OrdinalIgnoreCase))
+                    throw new DialogException(new ExceptionModel()
+                    {
+                        Title = "AirPlay cannot cast this source",
+                        Message = "This source is a DASH stream with separate video and audio. AirPlay receivers only play HLS or direct video URLs.",
+                        CanRetry = false
+                    });
                 var url = descriptor.Url.StartsWith("/") ? castBase + descriptor.Url : descriptor.Url;
                 cancellationToken.ThrowIfCancellationRequested();
                 Logger.i(nameof(CastingController), $"Started casting '{url}' with content type '{descriptor.Type}'.");

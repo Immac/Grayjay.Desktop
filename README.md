@@ -1,3 +1,5 @@
+> **Modified fork notice:** This repository is a modified fork of FUTO's Grayjay Desktop by Immac. It adds native AirPlay 2 casting support and related casting/HLS changes. It is distributed free of charge for non-commercial purposes under the Source First License 1.1 (see [LICENSE.md](LICENSE.md)).
+
 
 # Grayjay Desktop
 Grayjay is a multi-platform media application that allows you to watch content from multiple platforms in a single application. Using an extendable plugin system developers can make new integrations with additional platforms. Plugins are cross-compatible between Android and Desktop.

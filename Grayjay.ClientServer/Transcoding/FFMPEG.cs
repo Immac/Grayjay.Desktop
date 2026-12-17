@@ -20,38 +20,48 @@ namespace Grayjay.ClientServer.Transcoding
                 return true;
             Logger.i(nameof(FFMPEG), "Determining FFMPEG command");
 
-            string version;
             string fileName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
-            string ffmpegPath = null;
+            var candidates = new List<string>();
 
+            // Prefer a bundled/local executable when it is actually runnable. Repository checkouts
+            // may contain an unhydrated git-lfs pointer named "ffmpeg", which must not shadow the
+            // system binary on PATH.
             if (File.Exists(fileName))
+                candidates.Add(Path.GetFullPath(fileName));
+
+            if (OperatingSystem.IsLinux())
             {
-                ffmpegPath = fileName;
-            }
-            //We only do this for Linux because some users want to use system-dep, and it generally being present on PATH.
-            //On Windows/MacOS we always assume embedded version should work, or something else is wrong that needs to be fixed.
-            else if (OperatingSystem.IsLinux())
-            {
-                ffmpegPath = Environment.GetEnvironmentVariable("PATH")
-                    .Split(":")
-                    .FirstOrDefault(x => File.Exists(Path.Combine(x, fileName)));
-                if (ffmpegPath != null)
-                    ffmpegPath = Path.Combine(ffmpegPath, fileName);
+                var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+                foreach (var dir in pathEnv.Split(':', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var candidate = Path.Combine(dir, fileName);
+                    if (File.Exists(candidate) && !candidates.Contains(candidate))
+                        candidates.Add(candidate);
+                }
+                foreach (var fallback in new[] { "/usr/bin/ffmpeg", "/usr/sbin/ffmpeg", "/usr/local/bin/ffmpeg" })
+                {
+                    if (File.Exists(fallback) && !candidates.Contains(fallback))
+                        candidates.Add(fallback);
+                }
             }
             else
-                ffmpegPath = fileName; //Assume command
+                candidates.Add(fileName);
 
-            _ffmpegCommand = ffmpegPath;
-            Logger.i(nameof(FFMPEG), "Verifying FFMPEG: " + _ffmpegCommand);
-            version = TryFFMPEGVersion();
-            if (version == null)
+            foreach (var candidate in candidates)
             {
-                _isFFMPEGAvailable = false;
-                return false;
-            } 
-            Logger.i(nameof(FFMPEG), "FFMPEG Version found: " + version);
-            _isFFMPEGAvailable = true;
-            return true;
+                _ffmpegCommand = candidate;
+                Logger.i(nameof(FFMPEG), "Verifying FFMPEG: " + _ffmpegCommand);
+                var version = TryFFMPEGVersion();
+                if (!string.IsNullOrEmpty(version))
+                {
+                    Logger.i(nameof(FFMPEG), "FFMPEG Version found: " + version);
+                    _isFFMPEGAvailable = true;
+                    return true;
+                }
+            }
+
+            _isFFMPEGAvailable = false;
+            return false;
         }
         private static string TryFFMPEGVersion()
         {
@@ -69,21 +79,21 @@ namespace Grayjay.ClientServer.Transcoding
                 p.StartInfo.CreateNoWindow = true;
                 p.StartInfo.WindowStyle = ProcessWindowStyle.Hidden;
                 p.Start();
-                while(!p.StandardOutput.EndOfStream)
+                while (!p.StandardOutput.EndOfStream)
                 {
                     string line = p.StandardOutput.ReadLine();
                     strBuilder.AppendLine(line);
                 }
                 p.WaitForExit();
-                return _ffmpegVersionRegex.Match(strBuilder.ToString()).Groups[1].Value;
-            }
-            catch(InvalidOperationException ex)
-            {
-                throw new InvalidOperationException("FFMPEG is not available (" + _ffmpegCommand + ")");
+                if (p.ExitCode != 0)
+                    return null;
+                var match = _ffmpegVersionRegex.Match(strBuilder.ToString());
+                return match.Success ? match.Groups[1].Value : null;
             }
             catch (Exception ex)
             {
-                throw new InvalidOperationException("FFMPEG is not available (" + _ffmpegCommand + "): " + ex.Message);
+                Logger.w(nameof(FFMPEG), "FFMPEG verification failed for '" + _ffmpegCommand + "': " + ex.Message);
+                return null;
             }
         }
 

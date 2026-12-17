@@ -363,6 +363,17 @@ const OverlayCasting: Component = () => {
     const focus = useFocus();
     const casting = useCasting();
     const globalBack = () => (casting?.actions.close(), true);
+    const [pin$, setPin$] = createSignal<string>("");
+    const submitPin$ = async () => {
+        const pin = pin$();
+        if (!pin || pin.length < 4) return;
+        setPin$("");
+        try {
+            await CastingBackend.enterPin(pin);
+        } catch (e) {
+            console.warn("Failed to submit AirPlay PIN.", e);
+        }
+    };
 
     createEffect(on(casting!.dialogState, () => {
         requestAnimationFrame(() => {
@@ -416,9 +427,25 @@ const OverlayCasting: Component = () => {
                             </div>
                             
                             <div style="display: flex; width: 100%; flex-direction: column; justify-content: center; align-items: center; margin-top: 32px">
-                                <div style="color: #FFF; font-family: Inter; font-size: 24px; font-style: normal; font-weight: 600;">Connecting to casting device</div>
-                                <CircleLoader style={{"margin-top": "16px"}} />
-                                <div style="color: #8C8C8C; text-align: center; leading-trim: both; text-edge: cap; font-family: Inter; font-size: 16px; font-style: normal; font-weight: 400; line-height: normal; text-align: center; margin-top: 32px">Make sure you are on the same network VPNs and guest networks can cause issues</div>
+                                <Show when={casting?.airplayPin()} fallback={
+                                    <>
+                                        <div style="color: #FFF; font-family: Inter; font-size: 24px; font-style: normal; font-weight: 600;">Connecting to casting device</div>
+                                        <CircleLoader style={{"margin-top": "16px"}} />
+                                        <div style="color: #8C8C8C; text-align: center; leading-trim: both; text-edge: cap; font-family: Inter; font-size: 16px; font-style: normal; font-weight: 400; line-height: normal; text-align: center; margin-top: 32px">Make sure you are on the same network VPNs and guest networks can cause issues</div>
+                                    </>
+                                }>
+                                    {(pinInfo) => (
+                                        <>
+                                            <div style="color: #FFF; font-family: Inter; font-size: 24px; font-style: normal; font-weight: 600;">Enter the PIN shown on your TV</div>
+                                            <Show when={pinInfo().retry}>
+                                                <div style="color: #FF6B6B; font-family: Inter; font-size: 16px; margin-top: 12px">The PIN was rejected. A new code should be showing on your TV.</div>
+                                            </Show>
+                                            <div style="width: 320px; margin-top: 24px;">
+                                                <InputText label="PIN" small={true} style={{"width": "100%"}} value={pin$()} onTextChanged={(v) => { setPin$(v); if (v.length === 4) submitPin$(); }} focusable={true} onBack={globalBack} />
+                                            </div>
+                                        </>
+                                    )}
+                                </Show>
                             </div>
 
                             <div style="display: flex; width: 100%; flex-direction: column; justify-content: center; align-items: end; margin-top: 32px">
