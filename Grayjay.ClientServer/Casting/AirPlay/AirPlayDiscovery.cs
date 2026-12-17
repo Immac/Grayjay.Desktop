@@ -100,8 +100,11 @@ public sealed class AirPlayDiscovery : IDisposable
 
     private static bool SupportsVideoV2(Dictionary<string, string> txt)
     {
-        if (!txt.TryGetValue("features", out var features) || string.IsNullOrEmpty(features))
-            return false;
+        if (!txt.TryGetValue("features", out var features) || string.IsNullOrWhiteSpace(features))
+        {
+            if (!txt.TryGetValue("ft", out features) || string.IsNullOrWhiteSpace(features))
+                return false;
+        }
         try
         {
             var parts = features.Split(',');

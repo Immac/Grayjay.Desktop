@@ -49,11 +49,16 @@ public sealed class AirPlaySession : IAsyncDisposable
     private const long StreamType = 130;
     private const string UrlStreamClientType = "A6B27562-B43A-4F2D-B75F-82391E250194";
     private const string CommandUserAgent = "AirPlay/870.14.1";
+    private const int BaseSetupTimeoutMs = 60000;
+    private const int LoadAcceptTimeoutMs = 10000;
     public const string BplistContentType = "application/x-apple-binary-plist";
 
     private readonly AirPlayConnection _control;
     private readonly AirPlaySenderIdentity _identity;
     private readonly string _host;
+    private AirPlayTimingResponder? _timing;
+    private readonly object _loadAcceptLock = new();
+    private TaskCompletionSource<bool>? _itemAccepted;
     private HapStream? _eventStream;
     private TcpClient? _eventTcp;
     private string _rtspUri = "";
@@ -110,11 +115,12 @@ public sealed class AirPlaySession : IAsyncDisposable
         var localAddress = _control.LocalAddress;
         var uriHost = localAddress.Contains(':') ? $"[{localAddress}]" : localAddress;
         _rtspUri = $"rtsp://{uriHost}/{Random.Shared.Next(1, int.MaxValue)}";
+        _timing = AirPlayTimingResponder.TryCreate(_control.LocalAddress, _control.RemoteAddress);
         var sessionBody = new Dictionary<string, object?>
         {
             ["deviceID"] = _identity.DeviceId,
             ["sessionUUID"] = _sessionId,
-            ["timingProtocol"] = "None",
+            ["timingProtocol"] = _timing != null ? "NTP" : "None",
             ["isMultiSelectAirPlay"] = true,
             ["groupContainsGroupLeader"] = false,
             ["macAddress"] = _identity.DeviceId,
@@ -127,16 +133,42 @@ public sealed class AirPlaySession : IAsyncDisposable
             ["sourceVersion"] = _identity.SourceVersion,
             ["statsCollectionEnabled"] = false,
         };
+        if (_timing != null)
+            sessionBody["timingPort"] = (long)_timing.Port;
         var resp = await _control.RequestAsync("SETUP", _rtspUri, "RTSP/1.0",
-            body: BinaryPlist.Encode(sessionBody), contentType: BplistContentType, ct: ct, timeoutMs: 20000);
+            body: BinaryPlist.Encode(sessionBody), contentType: BplistContentType, ct: ct, timeoutMs: BaseSetupTimeoutMs);
         EnsureSuccess(resp, "SETUP");
         var reply = DecodeDict(resp.Body);
         long eventPort = GetLong(reply, "eventPort") ?? 0;
         if (eventPort <= 0 || eventPort > 65535)
             throw new AirPlayProtocolException("SETUP reply had no event port");
+        if (_timing != null && GetLong(reply, "timingPort") is long receiverTimingPort && receiverTimingPort > 0 && receiverTimingPort <= 65535)
+            _timing.Reach((int)receiverTimingPort);
 
-        _eventTcp = new TcpClient { NoDelay = true };
-        await _eventTcp.ConnectAsync(_host, (int)eventPort, ct);
+        TcpClient? eventTcp = null;
+        for (int attempt = 1; attempt <= 5; attempt++)
+        {
+            var candidate = new TcpClient { NoDelay = true };
+            try
+            {
+                await candidate.ConnectAsync(_host, (int)eventPort, ct);
+                eventTcp = candidate;
+                break;
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionRefused && attempt < 5)
+            {
+                candidate.Dispose();
+                await Task.Delay(200, ct);
+            }
+            catch
+            {
+                candidate.Dispose();
+                throw;
+            }
+        }
+        if (eventTcp == null)
+            throw new AirPlayProtocolException("Could not connect to the AirPlay event port");
+        _eventTcp = eventTcp;
         var shared = _control.SharedSecret ?? throw new InvalidOperationException("Control connection is not verified");
         var eventSession = new HapCrypto.HapSession(
             HapCrypto.Hkdf(shared, "Events-Salt", "Events-Read-Encryption-Key"),
@@ -177,6 +209,9 @@ public sealed class AirPlaySession : IAsyncDisposable
 
     public async Task LoadAsync(string url, string mediaType, TimeSpan startPosition, double rate, CancellationToken ct)
     {
+        var acceptedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_loadAcceptLock)
+            _itemAccepted = acceptedTcs;
         var itemId = Guid.NewGuid().ToString().ToUpperInvariant();
         _currentItemId = itemId;
         _lastPolledState = -1;
@@ -184,33 +219,77 @@ public sealed class AirPlaySession : IAsyncDisposable
         _lastPolledDurationMs = long.MinValue;
         _lastPolledRateBits = long.MinValue;
 
-        await SendCommandAsync(new Dictionary<string, object?>
+        try
         {
-            ["type"] = "insertPlayQueueItem",
-            ["item"] = new Dictionary<string, object?>
+            await SendCommandAsync(new Dictionary<string, object?>
             {
-                ["uuid"] = itemId,
-                ["mediaType"] = mediaType,
-                ["Content-Location"] = url,
-                ["Start-Position"] = CmTime(startPosition),
+                ["type"] = "insertPlayQueueItem",
+                ["item"] = new Dictionary<string, object?>
+                {
+                    ["uuid"] = itemId,
+                    ["mediaType"] = mediaType,
+                    ["Content-Location"] = url,
+                    ["Start-Position"] = CmTime(startPosition),
+                }
+            }, ct);
+            await SendCommandAsync(new Dictionary<string, object?>
+            {
+                ["type"] = "setProperty",
+                ["property"] = "isInterestedInDateRange",
+                ["value"] = true,
+                ["item"] = new Dictionary<string, object?> { ["uuid"] = itemId },
+            }, ct);
+            await SendCommandAsync(new Dictionary<string, object?>
+            {
+                ["type"] = "setProperty",
+                ["property"] = "actionAtItemEnd",
+                ["value"] = 1L,
+            }, ct);
+            if (rate > 0)
+                await SetRateInternalAsync(rate, ct);
+            StartPolling();
+
+            try
+            {
+                using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                acceptCts.CancelAfter(LoadAcceptTimeoutMs);
+                await acceptedTcs.Task.WaitAsync(acceptCts.Token);
             }
-        }, ct);
-        await SendCommandAsync(new Dictionary<string, object?>
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException("The AirPlay receiver did not accept the media item in time.");
+            }
+        }
+        finally
         {
-            ["type"] = "setProperty",
-            ["property"] = "isInterestedInDateRange",
-            ["value"] = true,
-            ["item"] = new Dictionary<string, object?> { ["uuid"] = itemId },
-        }, ct);
-        await SendCommandAsync(new Dictionary<string, object?>
+            lock (_loadAcceptLock)
+            {
+                if (ReferenceEquals(_itemAccepted, acceptedTcs))
+                    _itemAccepted = null;
+            }
+        }
+    }
+
+    private void SignalItemAccepted()
+    {
+        TaskCompletionSource<bool>? tcs;
+        lock (_loadAcceptLock)
         {
-            ["type"] = "setProperty",
-            ["property"] = "actionAtItemEnd",
-            ["value"] = 1L,
-        }, ct);
-        if (rate > 0)
-            await SetRateInternalAsync(rate, ct);
-        StartPolling();
+            tcs = _itemAccepted;
+            _itemAccepted = null;
+        }
+        tcs?.TrySetResult(true);
+    }
+
+    private void FailItemAccepted(Exception error)
+    {
+        TaskCompletionSource<bool>? tcs;
+        lock (_loadAcceptLock)
+        {
+            tcs = _itemAccepted;
+            _itemAccepted = null;
+        }
+        tcs?.TrySetException(error);
     }
 
     public Task SetRateAsync(double rate, CancellationToken ct) => SetRateInternalAsync(rate, ct);
@@ -349,11 +428,13 @@ public sealed class AirPlaySession : IAsyncDisposable
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
             {
+                FailItemAccepted(ex);
                 if (!_closing) Disconnected?.Invoke(ex);
                 return;
             }
             if (msg == null)
             {
+                FailItemAccepted(new IOException("AirPlay event channel closed"));
                 if (!_closing) Disconnected?.Invoke(null);
                 return;
             }
@@ -402,6 +483,12 @@ public sealed class AirPlaySession : IAsyncDisposable
             ErrorReceived?.Invoke(err);
             return;
         }
+        if (inner.GetValueOrDefault("item") is Dictionary<string, object?> acceptedItem
+            && acceptedItem.GetValueOrDefault("uuid") is string acceptedUuid
+            && acceptedUuid == _currentItemId)
+        {
+            SignalItemAccepted();
+        }
         // Playback state arrives either as {type:"playbackState", name:"playing"} or
         // {name:"playbackState", params:{playbackState:"playing"}} depending on the receiver.
         var stateName = TryGetStateName(inner);
@@ -409,7 +496,10 @@ public sealed class AirPlaySession : IAsyncDisposable
         {
             var state = MapState(stateName);
             if (state != AirPlayPlaybackState.Unknown)
+            {
+                SignalItemAccepted();
                 PlaybackStateChanged?.Invoke(state);
+            }
             return;
         }
         if (type == "notification")
@@ -423,7 +513,10 @@ public sealed class AirPlaySession : IAsyncDisposable
                     break;
                 case "currentItemChanged":
                     if (inner.GetValueOrDefault("item") is Dictionary<string, object?> item && item.GetValueOrDefault("uuid") is string uuid)
+                    {
                         _currentItemId = uuid;
+                        SignalItemAccepted();
+                    }
                     break;
                 case "itemPlayedToEnd":
                     MediaEnded?.Invoke();
@@ -489,6 +582,7 @@ public sealed class AirPlaySession : IAsyncDisposable
         var state = MapState(stateName);
         if (state != AirPlayPlaybackState.Unknown)
         {
+            SignalItemAccepted();
             int stateVal = (int)state;
             if (stateVal != _lastPolledState)
             {
@@ -586,6 +680,7 @@ public sealed class AirPlaySession : IAsyncDisposable
     {
         if (_closing) return;
         _closing = true;
+        FailItemAccepted(new IOException("AirPlay session closed"));
         try
         {
             if (_streamId > 0)
@@ -601,6 +696,7 @@ public sealed class AirPlaySession : IAsyncDisposable
         _pending.Clear();
         try { _eventStream?.RawStream.Dispose(); } catch { }
         try { _eventTcp?.Dispose(); } catch { }
+        try { _timing?.Dispose(); } catch { }
         try { _control.Dispose(); } catch { }
         try { if (_eventLoopTask != null) await _eventLoopTask; } catch { }
         try { if (_feedbackTask != null) await _feedbackTask; } catch { }

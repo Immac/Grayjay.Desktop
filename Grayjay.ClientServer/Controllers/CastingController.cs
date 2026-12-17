@@ -226,10 +226,10 @@ namespace Grayjay.ClientServer.Controllers
                 }
                 catch (Exception ex)
                 {
-                    Logger.w(nameof(CastingController), "AirPlay HLS preparation failed", ex);
+                    Logger.w(nameof(CastingController), "AirPlay HLS preparation/playback failed", ex);
                     throw new DialogException(new ExceptionModel()
                     {
-                        Title = "Could not prepare video for AirPlay",
+                        Title = ex is TimeoutException ? "AirPlay receiver did not start playback" : "Could not prepare video for AirPlay",
                         Message = ex.Message,
                         CanRetry = true
                     });
@@ -248,7 +248,19 @@ namespace Grayjay.ClientServer.Controllers
                 var url = descriptor.Url.StartsWith("/") ? castBase + descriptor.Url : descriptor.Url;
                 cancellationToken.ThrowIfCancellationRequested();
                 Logger.i(nameof(CastingController), $"Started casting '{url}' with content type '{descriptor.Type}'.");
-                await activeDevice.MediaLoadAsync(streamType, descriptor.Type, url, TimeSpan.FromSeconds(resumePosition), TimeSpan.FromSeconds(duration), title, thumbnailUrl, speed, cancellationToken);
+                try
+                {
+                    await activeDevice.MediaLoadAsync(streamType, descriptor.Type, url, TimeSpan.FromSeconds(resumePosition), TimeSpan.FromSeconds(duration), title, thumbnailUrl, speed, cancellationToken);
+                }
+                catch (TimeoutException ex) when (activeDevice.DeviceInfo.Type == CastProtocolType.Airplay)
+                {
+                    throw new DialogException(new ExceptionModel()
+                    {
+                        Title = "AirPlay receiver did not start playback",
+                        Message = ex.Message,
+                        CanRetry = true
+                    });
+                }
             }
 
             var subtitleUrl = subtitle != null ? DetailsController.BuildSubtitleUrl(state, subtitleIndex, subtitleIsLocal, settings) : null;

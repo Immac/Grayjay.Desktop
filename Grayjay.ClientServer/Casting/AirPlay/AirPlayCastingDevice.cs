@@ -214,7 +214,17 @@ public sealed class AirPlayCastingDevice : CastingDevice
         _localEndPoint = null;
 
         ConnectionState.SetState(CastConnectionState.Connecting);
-        var (connection, session) = await EstablishAsync(host, port, ct);
+        AirPlayConnection connection;
+        AirPlaySession session;
+        try
+        {
+            (connection, session) = await EstablishAsync(host, port, ct);
+        }
+        catch
+        {
+            ResetConnectingOnFailure();
+            throw;
+        }
         bool accepted;
         lock (_stateLock)
         {
@@ -358,7 +368,17 @@ public sealed class AirPlayCastingDevice : CastingDevice
 
         Logger.i(nameof(AirPlayCastingDevice), $"Reconnecting to {DeviceInfo.Name} at {_host}:{_port} for AirPlay playback");
         ConnectionState.SetState(CastConnectionState.Connecting);
-        var (connection, newSession) = await EstablishAsync(_host, _port, cancellationToken);
+        AirPlayConnection connection;
+        AirPlaySession newSession;
+        try
+        {
+            (connection, newSession) = await EstablishAsync(_host, _port, cancellationToken);
+        }
+        catch
+        {
+            ResetConnectingOnFailure();
+            throw;
+        }
         bool accepted;
         lock (_stateLock)
         {
@@ -382,6 +402,12 @@ public sealed class AirPlayCastingDevice : CastingDevice
         ConnectionState.SetState(CastConnectionState.Connected);
         Logger.i(nameof(AirPlayCastingDevice), $"Reconnected to {DeviceInfo.Name} via AirPlay (local {connection.LocalAddress})");
         return newSession;
+    }
+
+    private void ResetConnectingOnFailure()
+    {
+        if (!_stopped && !_disposed && ConnectionState.State == CastConnectionState.Connecting)
+            ConnectionState.SetState(CastConnectionState.Disconnected);
     }
 
     private AirPlaySession RequireSession()
@@ -412,8 +438,8 @@ public sealed class AirPlayCastingDevice : CastingDevice
             _lastTitle = title;
             _lastThumbnailUrl = thumbnailUrl;
             _lastSpeed = speed;
-            await session.LoadAsync(contentId, mediaType, resumePosition, speed ?? 1.0, cancellationToken);
             _hasLoaded = true;
+            await session.LoadAsync(contentId, mediaType, resumePosition, speed ?? 1.0, cancellationToken);
             if (speed.HasValue)
                 _lastRate = speed.Value;
             if (mediaType == "streaming")
@@ -494,8 +520,8 @@ public sealed class AirPlayCastingDevice : CastingDevice
             session = await SwapSessionLockedAsync(_host!, _port, cancellationToken);
         _ended = false;
         var rate = _lastRate > 0 ? _lastRate : 1.0;
-        await session.LoadAsync(contentId, mediaType, position, rate, cancellationToken);
         _hasLoaded = true;
+        await session.LoadAsync(contentId, mediaType, position, rate, cancellationToken);
         if (mediaType == "streaming")
         {
             int subtitleIndex = ParseSubtitleIndex(contentId);
@@ -600,9 +626,11 @@ public sealed class AirPlayCastingDevice : CastingDevice
                 else continue;
 
                 // Receivers number every distinct audio/subtitle rendition in master order,
-                // counting the same rendition repeated across groups only once.
-                var dedupeKey = kind + "|" + (attrs.GetValueOrDefault("LANGUAGE") ?? "") + "|" +
-                    (attrs.GetValueOrDefault("NAME") ?? attrs.GetValueOrDefault("INSTREAM-ID") ?? attrs.GetValueOrDefault("URI") ?? "");
+                // counting the same rendition repeated across groups only once. The raw TYPE is
+                // part of the key: CLOSED-CAPTIONS and SUBTITLES with the same language/name
+                // are still two different renditions.
+                var dedupeKey = mediaType + "|" + (attrs.GetValueOrDefault("LANGUAGE") ?? "") + "|" +
+                    (attrs.GetValueOrDefault("NAME") ?? "");
                 if (!renditionIndices.TryGetValue(dedupeKey, out var index))
                 {
                     index = nextIndex++;

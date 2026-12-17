@@ -28,6 +28,7 @@ public static class LocalHls
         public long Bandwidth { get; set; }
         public string? VideoCodec { get; set; }
         public string? AudioCodec { get; set; }
+        public long LastAccessTicks = DateTime.UtcNow.Ticks;
     }
 
     private sealed class InputSpec
@@ -197,7 +198,7 @@ public static class LocalHls
         if (audio != null && audioSpec == null)
             throw new NotSupportedException("Could not resolve the audio source for AirPlay casting.");
 
-        var keySource = $"{videoSpec.Url}\n{videoSpec.FilePath}\n{audioSpec?.Url}\n{audioSpec?.FilePath}\n{video.Container}\n{video.Codec}\n{video.Width}x{video.Height}";
+        var keySource = $"{DescribeSpec(videoSpec)}\n{DescribeSpec(audioSpec)}\n{video.Container}\n{video.Codec}\n{video.Width}x{video.Height}";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(keySource))).Substring(0, 24).ToLowerInvariant();
         var cacheDir = Path.Combine(CacheRoot, key);
 
@@ -226,7 +227,8 @@ public static class LocalHls
                 Height = video.Height,
                 Bandwidth = Math.Max(1_000_000, video is VideoUrlSource vu ? vu.Bitrate : 0) + Math.Max(0, audio?.Bitrate ?? 0),
                 VideoCodec = video.Codec,
-                AudioCodec = audio?.Codec
+                AudioCodec = audio?.Codec,
+                LastAccessTicks = DateTime.UtcNow.Ticks
             };
 
             if (File.Exists(Path.Combine(cacheDir, "index.m3u8")) && File.Exists(Path.Combine(cacheDir, "meta.json")))
@@ -301,8 +303,9 @@ public static class LocalHls
                     "-hls_time", "6",
                     "-hls_playlist_type", "vod",
                     "-hls_flags", "independent_segments",
-                    "-hls_segment_type", "mpegts",
-                    "-hls_segment_filename", Path.Combine(staging, "seg_%05d.ts"),
+                    "-hls_segment_type", "fmp4",
+                    "-hls_fmp4_init_filename", "init.mp4",
+                    "-hls_segment_filename", Path.Combine(staging, "seg_%05d.m4s"),
                     playlist
                 });
                 var ffmpegSw = System.Diagnostics.Stopwatch.StartNew();
@@ -335,6 +338,26 @@ public static class LocalHls
             cacheLock?.Dispose();
             gate.Release();
         }
+    }
+
+    private static string DescribeSpec(InputSpec? spec)
+    {
+        if (spec == null) return "";
+        var sb = new StringBuilder();
+        sb.Append(spec.Url ?? "").Append('\n').Append(spec.FilePath ?? "");
+        if (!string.IsNullOrWhiteSpace(spec.FilePath))
+        {
+            try
+            {
+                var fi = new FileInfo(spec.FilePath);
+                if (fi.Exists)
+                    sb.Append('|').Append(fi.Length).Append('|').Append(fi.LastWriteTimeUtc.Ticks);
+            }
+            catch { }
+        }
+        foreach (var header in spec.Headers.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            sb.Append('\n').Append(header.Key.ToLowerInvariant()).Append('=').Append(header.Value);
+        return sb.ToString();
     }
 
     private static void TryDeleteFile(string? path)
@@ -542,18 +565,32 @@ public static class LocalHls
         }
     }
 
+    private static bool IsSensitiveRedirectHeader(string name)
+        => name.Equals("Cookie", StringComparison.OrdinalIgnoreCase)
+           || name.Equals("Cookie2", StringComparison.OrdinalIgnoreCase)
+           || name.Equals("Authorization", StringComparison.OrdinalIgnoreCase)
+           || name.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsCrossOrigin(Uri from, Uri to)
+        => !string.Equals(from.Scheme, to.Scheme, StringComparison.OrdinalIgnoreCase)
+           || !string.Equals(from.Host, to.Host, StringComparison.OrdinalIgnoreCase)
+           || from.Port != to.Port;
+
     private static async Task<(HttpResponseMessage Response, string FinalUrl)> SendRangeAsync(InputSpec spec, string? range, CancellationToken cancellationToken)
     {
         var currentUrl = spec.Url!;
+        bool crossOrigin = false;
         for (int redirect = 0; redirect < 6; redirect++)
         {
-            var request = new HttpRequestMessage(HttpMethod.Get, currentUrl);
+            using var request = new HttpRequestMessage(HttpMethod.Get, currentUrl);
             foreach (var header in spec.Headers)
             {
                 if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase)
                     || header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
                     || header.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase)
                     || header.Key.Equals("Range", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (crossOrigin && IsSensitiveRedirectHeader(header.Key))
                     continue;
                 request.Headers.TryAddWithoutValidation(header.Key, header.Value);
             }
@@ -569,7 +606,16 @@ public static class LocalHls
                 resp.Dispose();
                 if (location == null)
                     throw new IOException("Redirect without Location header.");
-                currentUrl = location.IsAbsoluteUri ? location.ToString() : new Uri(new Uri(currentUrl), location).ToString();
+                var nextUrl = location.IsAbsoluteUri ? location.ToString() : new Uri(new Uri(currentUrl), location).ToString();
+                try
+                {
+                    if (Uri.TryCreate(currentUrl, UriKind.Absolute, out var fromUri)
+                        && Uri.TryCreate(nextUrl, UriKind.Absolute, out var toUri)
+                        && IsCrossOrigin(fromUri, toUri))
+                        crossOrigin = true;
+                }
+                catch { crossOrigin = true; }
+                currentUrl = nextUrl;
                 continue;
             }
             return (resp, currentUrl);
@@ -578,12 +624,18 @@ public static class LocalHls
     }
 
     public static PreparedHls? GetEntry(string token)
-        => Entries.TryGetValue(token, out var entry) ? entry : null;
+    {
+        if (!Entries.TryGetValue(token, out var entry))
+            return null;
+        Interlocked.Exchange(ref entry.LastAccessTicks, DateTime.UtcNow.Ticks);
+        return entry;
+    }
 
     public static string? GetMasterPlaylist(HttpContext context, string token, int subtitleIndex, bool subtitleIsLocal)
     {
         if (!Entries.TryGetValue(token, out var entry))
             return null;
+        Interlocked.Exchange(ref entry.LastAccessTicks, DateTime.UtcNow.Ticks);
         var dir = entry.Directory;
         if (!File.Exists(Path.Combine(dir, "index.m3u8")))
             return null;
@@ -592,7 +644,7 @@ public static class LocalHls
         var state = context.GetState();
         var sb = new StringBuilder();
         sb.AppendLine("#EXTM3U");
-        sb.AppendLine("#EXT-X-VERSION:6");
+        sb.AppendLine("#EXT-X-VERSION:7");
         sb.AppendLine("#EXT-X-INDEPENDENT-SEGMENTS");
         if (subtitleIndex >= 0)
         {
@@ -622,6 +674,7 @@ public static class LocalHls
             return false;
         if (!Entries.TryGetValue(token, out var entry))
             return false;
+        Interlocked.Exchange(ref entry.LastAccessTicks, DateTime.UtcNow.Ticks);
         var candidate = Path.Combine(entry.Directory, file);
         if (!File.Exists(candidate))
             return false;
@@ -641,31 +694,75 @@ public static class LocalHls
         {
             if (!Directory.Exists(CacheRoot)) return;
             var now = DateTime.UtcNow;
-            var dirs = new DirectoryInfo(CacheRoot).GetDirectories().OrderByDescending(d => d.LastWriteTimeUtc).ToList();
-            long total = 0;
-            foreach (var dir in dirs)
+            var infos = new List<(DirectoryInfo Dir, DateTime LastUsed, long Size, bool InUse, bool Building)>();
+            foreach (var dir in new DirectoryInfo(CacheRoot).GetDirectories())
             {
-                var isBuilding = dir.Name.Contains(".building-");
-                var age = now - dir.LastWriteTimeUtc;
-                if ((isBuilding && age > TimeSpan.FromHours(1)) || (!isBuilding && age > TimeSpan.FromHours(24)))
+                var building = dir.Name.Contains(".building-");
+                var hasEntry = Entries.TryGetValue(dir.Name, out var entry);
+                var lastUsed = dir.LastWriteTimeUtc;
+                if (hasEntry && entry != null)
                 {
-                    try { dir.Delete(true); } catch { }
-                    continue;
+                    var ticks = Interlocked.Read(ref entry.LastAccessTicks);
+                    if (ticks > 0)
+                        lastUsed = new DateTime(ticks, DateTimeKind.Utc);
                 }
                 long size = 0;
                 try { size = dir.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length); } catch { }
-                total += size;
-                if (total > 3L * 1024 * 1024 * 1024)
+                // Never evict a cache directory the current process is serving.
+                var inUse = hasEntry && (now - lastUsed) < TimeSpan.FromHours(24);
+                infos.Add((dir, lastUsed, size, inUse, building));
+            }
+
+            foreach (var info in infos)
+            {
+                if (info.Building)
                 {
-                    try { dir.Delete(true); } catch { }
-                    if (dir.Name != null) Entries.TryRemove(dir.Name, out _);
-                    total -= size;
+                    if (now - info.Dir.LastWriteTimeUtc > TimeSpan.FromHours(24))
+                        TryDeleteCacheDir(info.Dir);
+                    continue;
                 }
+                if (!info.InUse && now - info.LastUsed > TimeSpan.FromHours(24))
+                    TryDeleteCacheDir(info.Dir);
+            }
+
+            var remaining = infos
+                .Where(i => i.Dir.Exists)
+                .Select(i => (i.Dir, i.LastUsed, i.Size, i.InUse, i.Building,
+                    ActualSize: GetDirectorySize(i.Dir)))
+                .OrderBy(i => i.LastUsed)
+                .ToList();
+            long total = remaining.Sum(i => i.ActualSize);
+            foreach (var info in remaining)
+            {
+                if (total <= 3L * 1024 * 1024 * 1024)
+                    break;
+                if (info.InUse || info.Building)
+                    continue;
+                if (TryDeleteCacheDir(info.Dir))
+                    total -= info.ActualSize;
             }
         }
         catch (Exception ex)
         {
             Logger.w(nameof(LocalHls), "Cache cleanup failed: " + ex.Message);
         }
+    }
+
+    private static long GetDirectorySize(DirectoryInfo dir)
+    {
+        try { return dir.EnumerateFiles("*", SearchOption.AllDirectories).Sum(f => f.Length); }
+        catch { return 0; }
+    }
+
+    private static bool TryDeleteCacheDir(DirectoryInfo dir)
+    {
+        try
+        {
+            dir.Delete(true);
+            if (dir.Name != null)
+                Entries.TryRemove(dir.Name, out _);
+            return true;
+        }
+        catch { return false; }
     }
 }

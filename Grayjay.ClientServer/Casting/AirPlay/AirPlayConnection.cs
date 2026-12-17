@@ -33,9 +33,12 @@ internal sealed class HapStream
     private readonly Stream _stream;
     private readonly HapCrypto.HapSession? _session;
     private byte[] _plain = Array.Empty<byte>();
+    private long _receivedBytes;
 
     public Stream RawStream => _stream;
     public bool HasSession => _session != null;
+    public long ReceivedBytes => Interlocked.Read(ref _receivedBytes);
+    public int BufferedBytes => _plain.Length;
 
     public HapStream(Stream stream, HapCrypto.HapSession? session = null)
     {
@@ -56,6 +59,7 @@ internal sealed class HapStream
         int n = await _stream.ReadAsync(raw, 0, raw.Length, ct);
         if (n <= 0)
             return false;
+        Interlocked.Add(ref _receivedBytes, n);
         var chunk = new byte[n];
         Buffer.BlockCopy(raw, 0, chunk, 0, n);
         var decrypted = _session?.Decrypt(chunk) ?? chunk;
@@ -162,6 +166,7 @@ public sealed class AirPlayConnection : IDisposable
     private readonly SemaphoreSlim _requestLock = new(1, 1);
     private HapStream _stream;
     private int _cseq;
+    private int _owedReplies;
     private readonly string _dacpId = $"{Random.Shared.NextInt64():X}";
     private readonly int _activeRemote = Random.Shared.Next();
     private bool _disposed;
@@ -223,6 +228,40 @@ public sealed class AirPlayConnection : IDisposable
         try
         {
             if (_disposed) throw new ObjectDisposedException(nameof(AirPlayConnection));
+
+            // A receiver may answer a timed-out request late. Drain it before sending the next
+            // request rather than tearing down the session for one transient silence.
+            while (_owedReplies > 0)
+            {
+                try
+                {
+                    using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    drainCts.CancelAfter(Math.Clamp(timeoutMs, 1000, 5000));
+                    var late = await _stream.ReadMessageAsync(drainCts.Token);
+                    if (late == null)
+                    {
+                        MarkBroken();
+                        throw new IOException("Connection closed while waiting for a late reply");
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    MarkBroken();
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    MarkBroken();
+                    throw new IOException("Still no answer to an earlier request");
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException)
+                {
+                    MarkBroken();
+                    throw;
+                }
+                _owedReplies--;
+            }
+
             var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["CSeq"] = (++_cseq).ToString(),
@@ -252,7 +291,17 @@ public sealed class AirPlayConnection : IDisposable
             if (body != null && body.Length > 0)
                 Buffer.BlockCopy(body, 0, requestBytes, headBytes.Length, body.Length);
 
-            await _stream.WriteAsync(requestBytes, ct);
+            var beforeReceived = _stream.ReceivedBytes;
+            var beforeBuffered = _stream.BufferedBytes;
+            try
+            {
+                await _stream.WriteAsync(requestBytes, ct);
+            }
+            catch
+            {
+                MarkBroken();
+                throw;
+            }
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(timeoutMs);
@@ -261,24 +310,54 @@ public sealed class AirPlayConnection : IDisposable
             {
                 msg = await _stream.ReadMessageAsync(timeoutCts.Token);
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                // The response is now out of sync with the connection; fail it so the session
-                // is torn down/reconnected rather than reading a stale reply on the next request.
-                try { _stream.RawStream.Dispose(); } catch { }
-                try { _tcp.Dispose(); } catch { }
+                if (_stream.ReceivedBytes != beforeReceived || _stream.BufferedBytes != beforeBuffered)
+                    MarkBroken();
+                else
+                    _owedReplies++;
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                if (_stream.ReceivedBytes != beforeReceived || _stream.BufferedBytes != beforeBuffered)
+                {
+                    // A reply started but did not finish: the stream is out of step.
+                    MarkBroken();
+                    throw new IOException($"{method} {target} timed out after response started", new TimeoutException());
+                }
+                _owedReplies++;
                 throw new TimeoutException($"{method} {target} timed out");
             }
+            catch (Exception ex) when (ex is IOException or InvalidDataException)
+            {
+                MarkBroken();
+                throw;
+            }
             if (msg == null)
+            {
+                MarkBroken();
                 throw new IOException("Connection closed by receiver");
+            }
             if (!msg.IsResponse)
+            {
+                MarkBroken();
                 throw new IOException($"Expected response but got '{msg.Method} {msg.Target}'");
+            }
             return new AirPlayHttpResponse { Status = msg.Status, Headers = msg.Headers, Body = msg.Body };
         }
         finally
         {
             _requestLock.Release();
         }
+    }
+
+    private void MarkBroken()
+    {
+        _disposed = true;
+        _owedReplies = 0;
+        try { _stream.RawStream.Dispose(); } catch { }
+        try { _tcp.Dispose(); } catch { }
     }
 
     public void Dispose()

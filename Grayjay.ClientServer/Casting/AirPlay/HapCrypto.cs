@@ -260,9 +260,11 @@ public static class HapCrypto
         {
             lock (_outLock)
             {
+                if (plaintext.Length == 0)
+                    return Array.Empty<byte>();
                 using var ms = new MemoryStream();
                 int off = 0;
-                while (off < plaintext.Length || (off == 0 && plaintext.Length == 0))
+                while (off < plaintext.Length)
                 {
                     int len = Math.Min(FrameLength, plaintext.Length - off);
                     var frame = new byte[len];
@@ -273,7 +275,6 @@ public static class HapCrypto
                     ms.Write(aad, 0, 2);
                     ms.Write(sealedFrame, 0, sealedFrame.Length);
                     off += len;
-                    if (len == 0) break;
                 }
                 return ms.ToArray();
             }
@@ -291,6 +292,8 @@ public static class HapCrypto
                 while (buf.Length - pos >= 2)
                 {
                     int len = buf[pos] | (buf[pos + 1] << 8);
+                    if (len < 1 || len > FrameLength)
+                        throw new InvalidDataException($"Invalid HAP frame length {len}");
                     int blockLen = len + AuthTagLength;
                     if (buf.Length - pos < 2 + blockLen)
                         break;

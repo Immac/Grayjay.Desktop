@@ -45,16 +45,19 @@ public static class HapTlv8
     {
         var result = new Dictionary<int, byte[]>();
         int pos = 0;
-        while (pos + 2 <= data.Length)
+        int previousType = -1;
+        while (pos < data.Length)
         {
+            if (pos + 2 > data.Length)
+                throw new InvalidDataException("Truncated TLV8 header");
             int type = data[pos];
             int len = data[pos + 1];
             pos += 2;
             if (pos + len > data.Length)
-                len = data.Length - pos;
+                throw new InvalidDataException("Truncated TLV8 value");
             var chunk = data.Slice(pos, len).ToArray();
             pos += len;
-            if (result.TryGetValue(type, out var existing))
+            if (type == previousType && result.TryGetValue(type, out var existing))
             {
                 var merged = new byte[existing.Length + chunk.Length];
                 Buffer.BlockCopy(existing, 0, merged, 0, existing.Length);
@@ -65,6 +68,7 @@ public static class HapTlv8
             {
                 result[type] = chunk;
             }
+            previousType = type;
         }
         return result;
     }

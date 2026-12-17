@@ -57,7 +57,14 @@ public static class AirPlayPairing
             };
         }
         if (resp.Status < 200 || resp.Status >= 300)
-            throw new AirPlayPairingException($"Pairing request failed with HTTP {resp.Status}");
+        {
+            bool authStatus = resp.Status is 401 or 403 or 470;
+            throw new AirPlayPairingException($"Pairing request failed with HTTP {resp.Status}")
+            {
+                PinRejected = pairSetup && (resp.Status is 401 or 403),
+                CredentialsRejected = !pairSetup && authStatus
+            };
+        }
         return tlv;
     }
 
@@ -233,6 +240,16 @@ public static class AirPlayPairing
                 HapCrypto.Hkdf(shared, "Control-Salt", "Control-Read-Encryption-Key"));
             conn.SharedSecret = shared;
             return conn;
+        }
+        catch (AirPlayPairingException ex) when (!ex.CredentialsRejected)
+        {
+            conn.Dispose();
+            throw new AirPlayPairingException(ex.Message, ex) { CredentialsRejected = true };
+        }
+        catch (InvalidDataException ex)
+        {
+            conn.Dispose();
+            throw new AirPlayPairingException("Receiver sent an invalid pair-verify response", ex) { CredentialsRejected = true };
         }
         catch
         {

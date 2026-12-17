@@ -66,6 +66,12 @@ namespace Grayjay.ClientServer
 
             _app = builder.Build();
 
+            _app.Use(async (context, next) =>
+            {
+                context.Response.Headers["Access-Control-Expose-Headers"] = "Accept-Ranges, Content-Length, Content-Range, Content-Type";
+                await next();
+            });
+
             _app.Lifetime.ApplicationStarted.Register(() => 
             {
                 var server = _app.Services.GetRequiredService<IServer>();
@@ -541,6 +547,7 @@ namespace Grayjay.ClientServer
                 context.Response.Headers["Access-Control-Allow-Origin"] = "*";
                 context.Response.Headers["Access-Control-Allow-Methods"] = string.Join(", ", methods);
                 context.Response.Headers["Access-Control-Allow-Headers"] = "*";
+                context.Response.Headers["Access-Control-Max-Age"] = "86400";
                 context.Response.StatusCode = 204;
                 return Task.CompletedTask;
             });
