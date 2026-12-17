@@ -237,6 +237,8 @@ public static class HapCrypto
         private const int AuthTagLength = 16;
         private readonly byte[] _outKey;
         private readonly byte[] _inKey;
+        private readonly object _outLock = new();
+        private readonly object _inLock = new();
         private ulong _outCounter;
         private ulong _inCounter;
         private byte[] _inBuffer = Array.Empty<byte>();
@@ -256,47 +258,53 @@ public static class HapCrypto
 
         public byte[] Encrypt(byte[] plaintext)
         {
-            using var ms = new MemoryStream();
-            int off = 0;
-            while (off < plaintext.Length || (off == 0 && plaintext.Length == 0))
+            lock (_outLock)
             {
-                int len = Math.Min(FrameLength, plaintext.Length - off);
-                var frame = new byte[len];
-                Buffer.BlockCopy(plaintext, off, frame, 0, len);
-                var aad = new byte[2];
-                BinaryPrimitives.WriteUInt16LittleEndian(aad, (ushort)len);
-                var sealedFrame = Seal(_outKey, Nonce(_outCounter++), frame, aad);
-                ms.Write(aad, 0, 2);
-                ms.Write(sealedFrame, 0, sealedFrame.Length);
-                off += len;
-                if (len == 0) break;
+                using var ms = new MemoryStream();
+                int off = 0;
+                while (off < plaintext.Length || (off == 0 && plaintext.Length == 0))
+                {
+                    int len = Math.Min(FrameLength, plaintext.Length - off);
+                    var frame = new byte[len];
+                    Buffer.BlockCopy(plaintext, off, frame, 0, len);
+                    var aad = new byte[2];
+                    BinaryPrimitives.WriteUInt16LittleEndian(aad, (ushort)len);
+                    var sealedFrame = Seal(_outKey, Nonce(_outCounter++), frame, aad);
+                    ms.Write(aad, 0, 2);
+                    ms.Write(sealedFrame, 0, sealedFrame.Length);
+                    off += len;
+                    if (len == 0) break;
+                }
+                return ms.ToArray();
             }
-            return ms.ToArray();
         }
 
         public byte[] Decrypt(byte[] data)
         {
-            var buf = new byte[_inBuffer.Length + data.Length];
-            Buffer.BlockCopy(_inBuffer, 0, buf, 0, _inBuffer.Length);
-            Buffer.BlockCopy(data, 0, buf, _inBuffer.Length, data.Length);
-            int pos = 0;
-            using var ms = new MemoryStream();
-            while (buf.Length - pos >= 2)
+            lock (_inLock)
             {
-                int len = buf[pos] | (buf[pos + 1] << 8);
-                int blockLen = len + AuthTagLength;
-                if (buf.Length - pos < 2 + blockLen)
-                    break;
-                var aad = new byte[2];
-                Buffer.BlockCopy(buf, pos, aad, 0, 2);
-                var block = new byte[blockLen];
-                Buffer.BlockCopy(buf, pos + 2, block, 0, blockLen);
-                var plain = Open(_inKey, Nonce(_inCounter++), block, aad);
-                ms.Write(plain, 0, plain.Length);
-                pos += 2 + blockLen;
+                var buf = new byte[_inBuffer.Length + data.Length];
+                Buffer.BlockCopy(_inBuffer, 0, buf, 0, _inBuffer.Length);
+                Buffer.BlockCopy(data, 0, buf, _inBuffer.Length, data.Length);
+                int pos = 0;
+                using var ms = new MemoryStream();
+                while (buf.Length - pos >= 2)
+                {
+                    int len = buf[pos] | (buf[pos + 1] << 8);
+                    int blockLen = len + AuthTagLength;
+                    if (buf.Length - pos < 2 + blockLen)
+                        break;
+                    var aad = new byte[2];
+                    Buffer.BlockCopy(buf, pos, aad, 0, 2);
+                    var block = new byte[blockLen];
+                    Buffer.BlockCopy(buf, pos + 2, block, 0, blockLen);
+                    var plain = Open(_inKey, Nonce(_inCounter++), block, aad);
+                    ms.Write(plain, 0, plain.Length);
+                    pos += 2 + blockLen;
+                }
+                _inBuffer = pos >= buf.Length ? Array.Empty<byte>() : buf.AsSpan(pos).ToArray();
+                return ms.ToArray();
             }
-            _inBuffer = pos >= buf.Length ? Array.Empty<byte>() : buf.AsSpan(pos).ToArray();
-            return ms.ToArray();
         }
     }
 }

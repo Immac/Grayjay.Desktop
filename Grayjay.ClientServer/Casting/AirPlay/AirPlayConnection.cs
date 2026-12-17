@@ -28,6 +28,8 @@ public sealed class AirPlayHttpResponse
 /// <summary>Byte stream with the HAP frame cipher layered on it plus HTTP/RTSP message framing.</summary>
 internal sealed class HapStream
 {
+    private const int MaxHeaderBytes = 64 * 1024;
+    private const int MaxBodyBytes = 16 * 1024 * 1024;
     private readonly Stream _stream;
     private readonly HapCrypto.HapSession? _session;
     private byte[] _plain = Array.Empty<byte>();
@@ -88,7 +90,13 @@ internal sealed class HapStream
         consumed = 0;
         int headerEnd = IndexOf(_plain, "\r\n\r\n"u8.ToArray());
         if (headerEnd < 0)
+        {
+            if (_plain.Length > MaxHeaderBytes)
+                throw new InvalidDataException("AirPlay message headers exceed the maximum allowed size.");
             return false;
+        }
+        if (headerEnd > MaxHeaderBytes)
+            throw new InvalidDataException("AirPlay message headers exceed the maximum allowed size.");
         var headText = Encoding.Latin1.GetString(_plain, 0, headerEnd);
         var lines = headText.Split("\r\n");
         var startParts = lines[0].Split(' ');
@@ -117,7 +125,10 @@ internal sealed class HapStream
         }
         int contentLength = 0;
         if (msg.Headers.TryGetValue("content-length", out var cl))
-            int.TryParse(cl, out contentLength);
+        {
+            if (!int.TryParse(cl, out contentLength) || contentLength < 0 || contentLength > MaxBodyBytes)
+                throw new InvalidDataException("Invalid or oversized AirPlay message Content-Length.");
+        }
         int total = headerEnd + 4 + contentLength;
         if (_plain.Length < total)
             return false;
@@ -148,6 +159,7 @@ public sealed class AirPlayConnection : IDisposable
 {
     private readonly TcpClient _tcp;
     private readonly NetworkStream _netStream;
+    private readonly SemaphoreSlim _requestLock = new(1, 1);
     private HapStream _stream;
     private int _cseq;
     private readonly string _dacpId = $"{Random.Shared.NextInt64():X}";
@@ -207,54 +219,66 @@ public sealed class AirPlayConnection : IDisposable
         CancellationToken ct = default,
         int timeoutMs = 15000)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(AirPlayConnection));
-        var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["CSeq"] = (++_cseq).ToString(),
-            ["DACP-ID"] = _dacpId,
-            ["Active-Remote"] = _activeRemote.ToString(),
-            ["Client-Instance"] = _dacpId,
-            ["User-Agent"] = DefaultUserAgent,
-            ["X-Apple-Client-Name"] = ClientName,
-        };
-        if (headers != null)
-        {
-            foreach (var kv in headers)
-                h[kv.Key] = kv.Value;
-        }
-        if (contentType != null)
-            h["Content-Type"] = contentType;
-        h["Content-Length"] = (body?.Length ?? 0).ToString();
-
-        var sb = new StringBuilder();
-        sb.Append(method).Append(' ').Append(target).Append(' ').Append(protocol).Append("\r\n");
-        foreach (var kv in h)
-            sb.Append(kv.Key).Append(": ").Append(kv.Value).Append("\r\n");
-        sb.Append("\r\n");
-        var headBytes = Encoding.UTF8.GetBytes(sb.ToString());
-        var requestBytes = new byte[headBytes.Length + (body?.Length ?? 0)];
-        Buffer.BlockCopy(headBytes, 0, requestBytes, 0, headBytes.Length);
-        if (body != null && body.Length > 0)
-            Buffer.BlockCopy(body, 0, requestBytes, headBytes.Length, body.Length);
-
-        await _stream.WriteAsync(requestBytes, ct);
-
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(timeoutMs);
-        WireMessage? msg;
+        await _requestLock.WaitAsync(ct);
         try
         {
-            msg = await _stream.ReadMessageAsync(timeoutCts.Token);
+            if (_disposed) throw new ObjectDisposedException(nameof(AirPlayConnection));
+            var h = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["CSeq"] = (++_cseq).ToString(),
+                ["DACP-ID"] = _dacpId,
+                ["Active-Remote"] = _activeRemote.ToString(),
+                ["Client-Instance"] = _dacpId,
+                ["User-Agent"] = DefaultUserAgent,
+                ["X-Apple-Client-Name"] = ClientName,
+            };
+            if (headers != null)
+            {
+                foreach (var kv in headers)
+                    h[kv.Key] = kv.Value;
+            }
+            if (contentType != null)
+                h["Content-Type"] = contentType;
+            h["Content-Length"] = (body?.Length ?? 0).ToString();
+
+            var sb = new StringBuilder();
+            sb.Append(method).Append(' ').Append(target).Append(' ').Append(protocol).Append("\r\n");
+            foreach (var kv in h)
+                sb.Append(kv.Key).Append(": ").Append(kv.Value).Append("\r\n");
+            sb.Append("\r\n");
+            var headBytes = Encoding.UTF8.GetBytes(sb.ToString());
+            var requestBytes = new byte[headBytes.Length + (body?.Length ?? 0)];
+            Buffer.BlockCopy(headBytes, 0, requestBytes, 0, headBytes.Length);
+            if (body != null && body.Length > 0)
+                Buffer.BlockCopy(body, 0, requestBytes, headBytes.Length, body.Length);
+
+            await _stream.WriteAsync(requestBytes, ct);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(timeoutMs);
+            WireMessage? msg;
+            try
+            {
+                msg = await _stream.ReadMessageAsync(timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // The response is now out of sync with the connection; fail it so the session
+                // is torn down/reconnected rather than reading a stale reply on the next request.
+                try { _stream.RawStream.Dispose(); } catch { }
+                try { _tcp.Dispose(); } catch { }
+                throw new TimeoutException($"{method} {target} timed out");
+            }
+            if (msg == null)
+                throw new IOException("Connection closed by receiver");
+            if (!msg.IsResponse)
+                throw new IOException($"Expected response but got '{msg.Method} {msg.Target}'");
+            return new AirPlayHttpResponse { Status = msg.Status, Headers = msg.Headers, Body = msg.Body };
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        finally
         {
-            throw new TimeoutException($"{method} {target} timed out");
+            _requestLock.Release();
         }
-        if (msg == null)
-            throw new IOException("Connection closed by receiver");
-        if (!msg.IsResponse)
-            throw new IOException($"Expected response but got '{msg.Method} {msg.Target}'");
-        return new AirPlayHttpResponse { Status = msg.Status, Headers = msg.Headers, Body = msg.Body };
     }
 
     public void Dispose()

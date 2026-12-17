@@ -13,65 +13,70 @@ namespace Grayjay.ClientServer.Transcoding
 
         private static bool _isFFMPEGAvailable = false;
         private static string _ffmpegCommand = null;
+        private static readonly object _availabilityLock = new();
 
         public static bool IsFFMPEGAvailable()
         {
             if (_isFFMPEGAvailable)
                 return true;
-            Logger.i(nameof(FFMPEG), "Determining FFMPEG command");
-
-            string fileName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
-            var candidates = new List<string>();
-
-            // Prefer a bundled/local executable when it is actually runnable. Repository checkouts
-            // may contain an unhydrated git-lfs pointer named "ffmpeg", which must not shadow the
-            // system binary on PATH.
-            if (File.Exists(fileName))
-                candidates.Add(Path.GetFullPath(fileName));
-
-            if (OperatingSystem.IsLinux())
+            lock (_availabilityLock)
             {
-                var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
-                foreach (var dir in pathEnv.Split(':', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    var candidate = Path.Combine(dir, fileName);
-                    if (File.Exists(candidate) && !candidates.Contains(candidate))
-                        candidates.Add(candidate);
-                }
-                foreach (var fallback in new[] { "/usr/bin/ffmpeg", "/usr/sbin/ffmpeg", "/usr/local/bin/ffmpeg" })
-                {
-                    if (File.Exists(fallback) && !candidates.Contains(fallback))
-                        candidates.Add(fallback);
-                }
-            }
-            else
-                candidates.Add(fileName);
-
-            foreach (var candidate in candidates)
-            {
-                _ffmpegCommand = candidate;
-                Logger.i(nameof(FFMPEG), "Verifying FFMPEG: " + _ffmpegCommand);
-                var version = TryFFMPEGVersion();
-                if (!string.IsNullOrEmpty(version))
-                {
-                    Logger.i(nameof(FFMPEG), "FFMPEG Version found: " + version);
-                    _isFFMPEGAvailable = true;
+                if (_isFFMPEGAvailable)
                     return true;
-                }
-            }
+                Logger.i(nameof(FFMPEG), "Determining FFMPEG command");
 
-            _isFFMPEGAvailable = false;
-            return false;
+                string fileName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
+                var candidates = new List<string>();
+
+                // Prefer a bundled/local executable when it is actually runnable. Repository checkouts
+                // may contain an unhydrated git-lfs pointer named "ffmpeg", which must not shadow the
+                // system binary on PATH.
+                if (File.Exists(fileName))
+                    candidates.Add(Path.GetFullPath(fileName));
+
+                if (OperatingSystem.IsLinux())
+                {
+                    var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+                    foreach (var dir in pathEnv.Split(':', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var candidate = Path.Combine(dir, fileName);
+                        if (File.Exists(candidate) && !candidates.Contains(candidate))
+                            candidates.Add(candidate);
+                    }
+                    foreach (var fallback in new[] { "/usr/bin/ffmpeg", "/usr/sbin/ffmpeg", "/usr/local/bin/ffmpeg" })
+                    {
+                        if (File.Exists(fallback) && !candidates.Contains(fallback))
+                            candidates.Add(fallback);
+                    }
+                }
+                else
+                    candidates.Add(fileName);
+
+                foreach (var candidate in candidates)
+                {
+                    _ffmpegCommand = candidate;
+                    Logger.i(nameof(FFMPEG), "Verifying FFMPEG: " + _ffmpegCommand);
+                    var version = TryFFMPEGVersion();
+                    if (!string.IsNullOrEmpty(version))
+                    {
+                        Logger.i(nameof(FFMPEG), "FFMPEG Version found: " + version);
+                        _isFFMPEGAvailable = true;
+                        return true;
+                    }
+                }
+
+                _isFFMPEGAvailable = false;
+                return false;
+            }
         }
         private static string TryFFMPEGVersion()
         {
             try
             {
                 Logger.i(nameof(FFMPEG), "FFMPEG Command: " + _ffmpegCommand);
-                Process p = new Process();
+                using var p = new Process();
                 p.StartInfo.FileName = _ffmpegCommand;
                 p.StartInfo.Arguments = "-version";
-                StringBuilder strBuilder = new StringBuilder();
                 p.StartInfo.UseShellExecute = false;
                 p.StartInfo.RedirectStandardInput = true;
                 p.StartInfo.RedirectStandardOutput = true;
@@ -79,15 +84,18 @@ namespace Grayjay.ClientServer.Transcoding
                 p.StartInfo.CreateNoWindow = true;
                 p.StartInfo.WindowStyle = ProcessWindowStyle.Hidden;
                 p.Start();
-                while (!p.StandardOutput.EndOfStream)
+                var stdoutTask = p.StandardOutput.ReadToEndAsync();
+                var stderrTask = p.StandardError.ReadToEndAsync();
+                if (!p.WaitForExit(10000))
                 {
-                    string line = p.StandardOutput.ReadLine();
-                    strBuilder.AppendLine(line);
+                    try { p.Kill(entireProcessTree: true); } catch { }
+                    return null;
                 }
-                p.WaitForExit();
+                var output = stdoutTask.GetAwaiter().GetResult();
+                stderrTask.GetAwaiter().GetResult();
                 if (p.ExitCode != 0)
                     return null;
-                var match = _ffmpegVersionRegex.Match(strBuilder.ToString());
+                var match = _ffmpegVersionRegex.Match(output);
                 return match.Success ? match.Groups[1].Value : null;
             }
             catch (Exception ex)

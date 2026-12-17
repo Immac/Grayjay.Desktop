@@ -107,7 +107,9 @@ public sealed class AirPlaySession : IAsyncDisposable
 
     private async Task StartAsync(CancellationToken ct)
     {
-        _rtspUri = $"rtsp://{_control.LocalAddress}/{Random.Shared.Next(1, int.MaxValue)}";
+        var localAddress = _control.LocalAddress;
+        var uriHost = localAddress.Contains(':') ? $"[{localAddress}]" : localAddress;
+        _rtspUri = $"rtsp://{uriHost}/{Random.Shared.Next(1, int.MaxValue)}";
         var sessionBody = new Dictionary<string, object?>
         {
             ["deviceID"] = _identity.DeviceId,

@@ -8,6 +8,8 @@ public sealed class AirPlayCastingDevice : CastingDevice
 {
     private readonly AirPlayCredentialStore _credentials;
     private readonly AirPlaySenderIdentity _identity = AirPlaySenderIdentity.CreateDefault();
+    private readonly SemaphoreSlim _operationLock = new(1, 1);
+    private readonly object _stateLock = new();
     private AirPlayConnection? _connection;
     private AirPlaySession? _session;
     private CancellationTokenSource? _connectCts;
@@ -55,58 +57,91 @@ public sealed class AirPlayCastingDevice : CastingDevice
 
     public bool SubmitPin(string pin)
     {
-        var tcs = _pinTcs;
-        if (tcs == null) return false;
-        _pinTcs = null;
+        TaskCompletionSource<string>? tcs;
+        lock (_stateLock)
+        {
+            tcs = _pinTcs;
+            if (tcs == null) return false;
+            _pinTcs = null;
+        }
         return tcs.TrySetResult(pin.Trim());
     }
 
     public override void Start()
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(AirPlayCastingDevice));
-        if (_connectCts != null) return;
-        _stopped = false;
-        _connectCts = new CancellationTokenSource();
+        CancellationToken token;
+        lock (_stateLock)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(AirPlayCastingDevice));
+            if (_connectCts != null) return;
+            _stopped = false;
+            _connectCts = new CancellationTokenSource();
+            token = _connectCts.Token;
+        }
         ConnectionState.SetState(CastConnectionState.Connecting);
-        _ = Task.Run(() => ConnectAsync(_connectCts.Token));
+        _ = Task.Run(() => ConnectAsync(token));
     }
 
     private async Task ConnectAsync(CancellationToken ct)
     {
-        var host = DeviceInfo.IPAddresses.FirstOrDefault()?.ToString();
-        int port = DeviceInfo.Port;
-        if (string.IsNullOrEmpty(host) || port <= 0)
-        {
-            Logger.w(nameof(AirPlayCastingDevice), $"AirPlay device {DeviceInfo.Name} has no address");
-            ConnectionState.SetState(CastConnectionState.Disconnected);
-            return;
-        }
-        _host = host;
-        _port = port;
         try
         {
-            var (connection, session) = await EstablishAsync(host, port, ct);
-            if (_stopped || ct.IsCancellationRequested)
-            {
-                await session.DisposeAsync();
-                return;
-            }
-            _connection = connection;
-            AttachSession(session);
-            _session = session;
-            if (IPAddress.TryParse(connection.LocalAddress, out var localIp))
-                _localEndPoint = new IPEndPoint(localIp, 0);
-            Logger.i(nameof(AirPlayCastingDevice), $"Connected to {DeviceInfo.Name} via AirPlay (local {connection.LocalAddress})");
-            ConnectionState.SetState(CastConnectionState.Connected);
+            await _operationLock.WaitAsync(ct);
         }
         catch (OperationCanceledException)
         {
-            if (!_stopped) ConnectionState.SetState(CastConnectionState.Disconnected);
+            return;
         }
-        catch (Exception ex)
+        try
         {
-            Logger.e(nameof(AirPlayCastingDevice), $"AirPlay connection to {DeviceInfo.Name} failed: {ex.Message}", ex);
-            ConnectionState.SetState(CastConnectionState.Disconnected);
+            var host = DeviceInfo.IPAddresses.FirstOrDefault()?.ToString();
+            int port = DeviceInfo.Port;
+            if (string.IsNullOrEmpty(host) || port <= 0)
+            {
+                Logger.w(nameof(AirPlayCastingDevice), $"AirPlay device {DeviceInfo.Name} has no address");
+                ConnectionState.SetState(CastConnectionState.Disconnected);
+                return;
+            }
+            _host = host;
+            _port = port;
+            try
+            {
+                var (connection, session) = await EstablishAsync(host, port, ct);
+                bool accepted;
+                lock (_stateLock)
+                {
+                    accepted = !_stopped && !_disposed && !ct.IsCancellationRequested;
+                    if (accepted)
+                    {
+                        _connection = connection;
+                        _session = session;
+                    }
+                }
+                if (!accepted)
+                {
+                    await session.DisposeAsync();
+                    connection.Dispose();
+                    return;
+                }
+                AttachSession(session);
+                if (IPAddress.TryParse(connection.LocalAddress, out var localIp))
+                    _localEndPoint = new IPEndPoint(localIp, 0);
+                Logger.i(nameof(AirPlayCastingDevice), $"Connected to {DeviceInfo.Name} via AirPlay (local {connection.LocalAddress})");
+                ConnectionState.SetState(CastConnectionState.Connected);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!_stopped) ConnectionState.SetState(CastConnectionState.Disconnected);
+            }
+            catch (Exception ex)
+            {
+                Logger.e(nameof(AirPlayCastingDevice), $"AirPlay connection to {DeviceInfo.Name} failed: {ex.Message}", ex);
+                if (!_stopped) ConnectionState.SetState(CastConnectionState.Disconnected);
+            }
+        }
+        finally
+        {
+            _operationLock.Release();
         }
     }
 
@@ -147,39 +182,58 @@ public sealed class AirPlayCastingDevice : CastingDevice
 
     private void AttachSession(AirPlaySession session)
     {
-        session.PlaybackStateChanged += OnSessionPlaybackState;
-        session.TimeChanged += OnSessionTime;
-        session.DurationChanged += OnSessionDuration;
-        session.RateChanged += OnSessionRate;
-        session.MediaEnded += OnSessionMediaEnded;
+        session.PlaybackStateChanged += state => { if (ReferenceEquals(_session, session)) OnSessionPlaybackState(state); };
+        session.TimeChanged += time => { if (ReferenceEquals(_session, session)) OnSessionTime(time); };
+        session.DurationChanged += duration => { if (ReferenceEquals(_session, session)) OnSessionDuration(duration); };
+        session.RateChanged += rate => { if (ReferenceEquals(_session, session)) OnSessionRate(rate); };
+        session.MediaEnded += () => { if (ReferenceEquals(_session, session)) OnSessionMediaEnded(); };
         session.ErrorReceived += msg => Logger.w(nameof(AirPlayCastingDevice), $"AirPlay receiver error: {msg}");
-        session.Disconnected += OnSessionDisconnected;
+        session.Disconnected += ex => OnSessionDisconnected(session, ex);
     }
 
     /// <summary>
     /// The receiver ignores a new play queue item on a session that already played one, so a new
     /// load (a different video, or the same video with different subtitles) gets a fresh session.
     /// </summary>
-    private async Task<AirPlaySession> SwapSessionAsync(string host, int port, CancellationToken ct)
+    private async Task<AirPlaySession> SwapSessionLockedAsync(string host, int port, CancellationToken ct)
     {
-        var old = _session;
-        _session = null;
+        AirPlaySession? old;
+        AirPlayConnection? oldConnection;
+        lock (_stateLock)
+        {
+            old = _session;
+            oldConnection = _connection;
+            _session = null;
+            _connection = null;
+        }
         if (old != null)
         {
             try { await old.DisposeAsync(); } catch { }
         }
-        var oldConnection = _connection;
-        _connection = null;
         try { oldConnection?.Dispose(); } catch { }
         _localEndPoint = null;
 
         ConnectionState.SetState(CastConnectionState.Connecting);
         var (connection, session) = await EstablishAsync(host, port, ct);
-        _connection = connection;
+        bool accepted;
+        lock (_stateLock)
+        {
+            accepted = !_stopped && !_disposed && !ct.IsCancellationRequested;
+            if (accepted)
+            {
+                _connection = connection;
+                _session = session;
+            }
+        }
+        if (!accepted)
+        {
+            await session.DisposeAsync();
+            connection.Dispose();
+            throw new OperationCanceledException(ct);
+        }
         AttachSession(session);
         if (IPAddress.TryParse(connection.LocalAddress, out var localIp))
             _localEndPoint = new IPEndPoint(localIp, 0);
-        _session = session;
         ConnectionState.SetState(CastConnectionState.Connected);
         Logger.i(nameof(AirPlayCastingDevice), $"AirPlay session re-established for {DeviceInfo.Name} (local {connection.LocalAddress})");
         return session;
@@ -197,10 +251,15 @@ public sealed class AirPlayCastingDevice : CastingDevice
 
             // Receiver shows a PIN; ask the UI for it.
             var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _pinTcs = tcs;
+            lock (_stateLock)
+            {
+                if (_stopped || _disposed)
+                    throw new OperationCanceledException(ct);
+                _pinTcs = tcs;
+            }
             PinRequested?.Invoke(attempt > 1);
             string pin;
-            using (ct.Register(() => tcs.TrySetCanceled()))
+            using (ct.Register(() => { lock (_stateLock) { if (ReferenceEquals(_pinTcs, tcs)) _pinTcs = null; } tcs.TrySetCanceled(); }))
             {
                 pin = await tcs.Task;
             }
@@ -258,38 +317,36 @@ public sealed class AirPlayCastingDevice : CastingDevice
         PlaybackState.MediaItemDidEnd();
     }
 
-    private void OnSessionDisconnected(Exception? error)
+    private void OnSessionDisconnected(AirPlaySession session, Exception? error)
     {
         if (_stopped) return;
-        Logger.i(nameof(AirPlayCastingDevice), error != null ? $"AirPlay session lost: {error.Message}" : "AirPlay session closed by receiver");
-        var session = _session;
-        _session = null;
-        var connection = _connection;
-        _connection = null;
-        _hasLoaded = false;
-        _localEndPoint = null;
-        try { _connectCts?.Dispose(); } catch { }
-        _connectCts = null;
-        ConnectionState.SetState(CastConnectionState.Disconnected);
-        if (session != null || connection != null)
+        AirPlayConnection? connection;
+        lock (_stateLock)
         {
-            _ = Task.Run(async () =>
-            {
-                if (session != null)
-                {
-                    try { await session.DisposeAsync(); } catch { }
-                }
-                try { connection?.Dispose(); } catch { }
-            });
+            if (!ReferenceEquals(_session, session)) return;
+            _session = null;
+            connection = _connection;
+            _connection = null;
+            _hasLoaded = false;
+            _localEndPoint = null;
+            try { _connectCts?.Dispose(); } catch { }
+            _connectCts = null;
         }
+        Logger.i(nameof(AirPlayCastingDevice), error != null ? $"AirPlay session lost: {error.Message}" : "AirPlay session closed by receiver");
+        ConnectionState.SetState(CastConnectionState.Disconnected);
+        _ = Task.Run(async () =>
+        {
+            try { await session.DisposeAsync(); } catch { }
+            try { connection?.Dispose(); } catch { }
+        });
     }
 
-    private async Task<AirPlaySession> EnsureSessionAsync(CancellationToken cancellationToken)
+    private async Task<AirPlaySession> EnsureSessionLockedAsync(CancellationToken cancellationToken)
     {
         var session = _session;
         if (session != null && ConnectionState.State == CastConnectionState.Connected)
             return session;
-        if (_disposed)
+        if (_disposed || _stopped)
             throw new ObjectDisposedException(nameof(AirPlayCastingDevice));
         var latestHost = DeviceInfo.IPAddresses.FirstOrDefault()?.ToString();
         if (!string.IsNullOrEmpty(latestHost))
@@ -302,16 +359,24 @@ public sealed class AirPlayCastingDevice : CastingDevice
         Logger.i(nameof(AirPlayCastingDevice), $"Reconnecting to {DeviceInfo.Name} at {_host}:{_port} for AirPlay playback");
         ConnectionState.SetState(CastConnectionState.Connecting);
         var (connection, newSession) = await EstablishAsync(_host, _port, cancellationToken);
-        if (_stopped || cancellationToken.IsCancellationRequested)
+        bool accepted;
+        lock (_stateLock)
+        {
+            accepted = !_stopped && !_disposed && !cancellationToken.IsCancellationRequested;
+            if (accepted)
+            {
+                _connection = connection;
+                _session = newSession;
+                _hasLoaded = false;
+            }
+        }
+        if (!accepted)
         {
             await newSession.DisposeAsync();
             connection.Dispose();
             throw new OperationCanceledException(cancellationToken);
         }
-        _connection = connection;
         AttachSession(newSession);
-        _session = newSession;
-        _hasLoaded = false;
         if (IPAddress.TryParse(connection.LocalAddress, out var localIp))
             _localEndPoint = new IPEndPoint(localIp, 0);
         ConnectionState.SetState(CastConnectionState.Connected);
@@ -329,72 +394,104 @@ public sealed class AirPlayCastingDevice : CastingDevice
 
     public override async Task MediaLoadAsync(string streamType, string contentType, string contentId, TimeSpan resumePosition, TimeSpan duration, string? title, string thumbnailUrl, double? speed = null, CancellationToken cancellationToken = default)
     {
-        var session = await EnsureSessionAsync(cancellationToken);
-        var type = contentType ?? "";
-        if (type.Contains("dash", StringComparison.OrdinalIgnoreCase))
-            throw new AirPlayProtocolException("AirPlay receivers cannot play DASH streams. Choose a source with HLS or a direct video URL.");
-        var mediaType = type.Contains("mpegurl", StringComparison.OrdinalIgnoreCase) ? "streaming" : "file";
-        int subtitleIndex = ParseSubtitleIndex(contentId);
-        if (_hasLoaded && _host != null && _port > 0)
-            session = await SwapSessionAsync(_host, _port, cancellationToken);
-        _ended = false;
-        _lastContentId = contentId;
-        _lastMediaType = mediaType;
-        _lastStreamType = streamType;
-        _lastTitle = title;
-        _lastThumbnailUrl = thumbnailUrl;
-        _lastSpeed = speed;
-        await session.LoadAsync(contentId, mediaType, resumePosition, speed ?? 1.0, cancellationToken);
-        _hasLoaded = true;
-        if (speed.HasValue)
-            _lastRate = speed.Value;
-        if (mediaType == "streaming")
-            _ = Task.Run(() => SyncSubtitleSelectionAsync(session, contentId, subtitleIndex >= 0));
+        await _operationLock.WaitAsync(cancellationToken);
+        try
+        {
+            var session = await EnsureSessionLockedAsync(cancellationToken);
+            var type = contentType ?? "";
+            if (type.Contains("dash", StringComparison.OrdinalIgnoreCase))
+                throw new AirPlayProtocolException("AirPlay receivers cannot play DASH streams. Choose a source with HLS or a direct video URL.");
+            var mediaType = type.Contains("mpegurl", StringComparison.OrdinalIgnoreCase) ? "streaming" : "file";
+            int subtitleIndex = ParseSubtitleIndex(contentId);
+            if (_hasLoaded && _host != null && _port > 0)
+                session = await SwapSessionLockedAsync(_host, _port, cancellationToken);
+            _ended = false;
+            _lastContentId = contentId;
+            _lastMediaType = mediaType;
+            _lastStreamType = streamType;
+            _lastTitle = title;
+            _lastThumbnailUrl = thumbnailUrl;
+            _lastSpeed = speed;
+            await session.LoadAsync(contentId, mediaType, resumePosition, speed ?? 1.0, cancellationToken);
+            _hasLoaded = true;
+            if (speed.HasValue)
+                _lastRate = speed.Value;
+            if (mediaType == "streaming")
+                _ = Task.Run(() => SyncSubtitleSelectionAsync(session, contentId, subtitleIndex >= 0));
+        }
+        finally
+        {
+            _operationLock.Release();
+        }
     }
 
     public override async Task MediaPauseAsync(CancellationToken cancellationToken = default)
     {
-        if (_session == null || ConnectionState.State != CastConnectionState.Connected)
-            return;
-        await _session.SetRateAsync(0.0, cancellationToken);
+        await _operationLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (_session == null || ConnectionState.State != CastConnectionState.Connected)
+                return;
+            await _session.SetRateAsync(0.0, cancellationToken);
+        }
+        finally
+        {
+            _operationLock.Release();
+        }
     }
 
     public override async Task MediaResumeAsync(CancellationToken cancellationToken = default)
     {
-        var disconnected = ConnectionState.State != CastConnectionState.Connected || _session == null;
-        var atEnd = _ended
-            || (PlaybackState.Duration > TimeSpan.Zero && PlaybackState.Time >= PlaybackState.Duration - TimeSpan.FromSeconds(1));
-        if ((atEnd || disconnected) && !string.IsNullOrEmpty(_lastContentId) && !string.IsNullOrEmpty(_lastMediaType) && _host != null && _port > 0)
+        await _operationLock.WaitAsync(cancellationToken);
+        try
         {
-            var position = atEnd ? TimeSpan.Zero : PlaybackState.Time;
-            Logger.i(nameof(AirPlayCastingDevice), disconnected
-                ? $"AirPlay session was disconnected; reconnecting and resuming at {position.TotalSeconds:F1}s"
-                : "AirPlay media ended; reloading from the beginning");
-            await LoadAtAsync(_lastContentId, _lastMediaType, position, cancellationToken);
-            return;
+            var disconnected = ConnectionState.State != CastConnectionState.Connected || _session == null;
+            var atEnd = _ended
+                || (PlaybackState.Duration > TimeSpan.Zero && PlaybackState.Time >= PlaybackState.Duration - TimeSpan.FromSeconds(1));
+            if ((atEnd || disconnected) && !string.IsNullOrEmpty(_lastContentId) && !string.IsNullOrEmpty(_lastMediaType) && _host != null && _port > 0)
+            {
+                var position = atEnd ? TimeSpan.Zero : PlaybackState.Time;
+                Logger.i(nameof(AirPlayCastingDevice), disconnected
+                    ? $"AirPlay session was disconnected; reconnecting and resuming at {position.TotalSeconds:F1}s"
+                    : "AirPlay media ended; reloading from the beginning");
+                await LoadAtLockedAsync(_lastContentId, _lastMediaType, position, cancellationToken);
+                return;
+            }
+            await RequireSession().SetRateAsync(1.0, cancellationToken);
         }
-        await RequireSession().SetRateAsync(1.0, cancellationToken);
+        finally
+        {
+            _operationLock.Release();
+        }
     }
 
     public override async Task MediaSeekAsync(TimeSpan time, CancellationToken cancellationToken = default)
     {
-        var disconnected = ConnectionState.State != CastConnectionState.Connected || _session == null;
-        if ((_ended || disconnected) && !string.IsNullOrEmpty(_lastContentId) && !string.IsNullOrEmpty(_lastMediaType) && _host != null && _port > 0)
+        await _operationLock.WaitAsync(cancellationToken);
+        try
         {
-            // After itemPlayedToEnd (or an idle session drop) the receiver may ignore scrub
-            // commands on the finished/missing item; reload it at the requested position.
-            Logger.i(nameof(AirPlayCastingDevice), $"AirPlay reload at {time.TotalSeconds:F1}s (ended={_ended}, disconnected={disconnected})");
-            await LoadAtAsync(_lastContentId, _lastMediaType, time, cancellationToken);
-            return;
+            var disconnected = ConnectionState.State != CastConnectionState.Connected || _session == null;
+            if ((_ended || disconnected) && !string.IsNullOrEmpty(_lastContentId) && !string.IsNullOrEmpty(_lastMediaType) && _host != null && _port > 0)
+            {
+                // After itemPlayedToEnd (or an idle session drop) the receiver may ignore scrub
+                // commands on the finished/missing item; reload it at the requested position.
+                Logger.i(nameof(AirPlayCastingDevice), $"AirPlay reload at {time.TotalSeconds:F1}s (ended={_ended}, disconnected={disconnected})");
+                await LoadAtLockedAsync(_lastContentId, _lastMediaType, time, cancellationToken);
+                return;
+            }
+            await RequireSession().SeekAsync(time, cancellationToken);
         }
-        await RequireSession().SeekAsync(time, cancellationToken);
+        finally
+        {
+            _operationLock.Release();
+        }
     }
 
-    private async Task LoadAtAsync(string contentId, string mediaType, TimeSpan position, CancellationToken cancellationToken)
+    private async Task LoadAtLockedAsync(string contentId, string mediaType, TimeSpan position, CancellationToken cancellationToken)
     {
-        var session = await EnsureSessionAsync(cancellationToken);
+        var session = await EnsureSessionLockedAsync(cancellationToken);
         if (_hasLoaded)
-            session = await SwapSessionAsync(_host!, _port, cancellationToken);
+            session = await SwapSessionLockedAsync(_host!, _port, cancellationToken);
         _ended = false;
         var rate = _lastRate > 0 ? _lastRate : 1.0;
         await session.LoadAsync(contentId, mediaType, position, rate, cancellationToken);
@@ -408,17 +505,33 @@ public sealed class AirPlayCastingDevice : CastingDevice
 
     public override async Task MediaStopAsync(CancellationToken cancellationToken = default)
     {
-        if (_session == null || ConnectionState.State != CastConnectionState.Connected)
-            return;
-        await _session.StopAsync(cancellationToken);
+        await _operationLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (_session == null || ConnectionState.State != CastConnectionState.Connected)
+                return;
+            await _session.StopAsync(cancellationToken);
+        }
+        finally
+        {
+            _operationLock.Release();
+        }
     }
 
     public override async Task ChangeSpeedAsync(double speed, CancellationToken cancellationToken = default)
     {
-        _lastRate = speed;
-        if (_session == null || ConnectionState.State != CastConnectionState.Connected)
-            return;
-        await _session.SetRateAsync(speed, cancellationToken);
+        await _operationLock.WaitAsync(cancellationToken);
+        try
+        {
+            _lastRate = speed;
+            if (_session == null || ConnectionState.State != CastConnectionState.Connected)
+                return;
+            await _session.SetRateAsync(speed, cancellationToken);
+        }
+        finally
+        {
+            _operationLock.Release();
+        }
     }
 
     public override Task ChangeVolumeAsync(double volume, CancellationToken cancellationToken = default) =>
@@ -455,15 +568,16 @@ public sealed class AirPlayCastingDevice : CastingDevice
         {
             using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
             var text = await client.GetStringAsync(masterUrl, ct);
-            int index = 0;
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int nextIndex = 0;
+            var renditionIndices = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            long? ourSubtitle = null;
+            long? firstSubtitle = null;
             foreach (var rawLine in text.Split('\n'))
             {
                 var line = rawLine.Trim();
                 if (!line.StartsWith("#EXT-X-MEDIA:", StringComparison.Ordinal)) continue;
                 var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 var body = line["#EXT-X-MEDIA:".Length..];
-                // Split on commas outside quotes.
                 var parts = new List<string>();
                 var cur = new System.Text.StringBuilder();
                 bool inQuotes = false;
@@ -479,14 +593,30 @@ public sealed class AirPlayCastingDevice : CastingDevice
                     int eq = p.IndexOf('=');
                     if (eq > 0) attrs[p[..eq].Trim()] = p[(eq + 1)..].Trim().Trim('"');
                 }
-                var mediaType = attrs.GetValueOrDefault("TYPE") ?? "";
-                if (mediaType != "AUDIO" && mediaType != "SUBTITLES") continue;
-                var dedupeKey = mediaType + "|" + (attrs.GetValueOrDefault("URI") ?? attrs.GetValueOrDefault("NAME") ?? "");
-                if (!seen.Add(dedupeKey)) continue;
-                if (mediaType == "SUBTITLES")
-                    return index;
-                index++;
+                var mediaType = (attrs.GetValueOrDefault("TYPE") ?? "").ToUpperInvariant();
+                string kind;
+                if (mediaType == "AUDIO") kind = "audio";
+                else if (mediaType == "SUBTITLES" || mediaType == "CLOSED-CAPTIONS") kind = "subtitle";
+                else continue;
+
+                // Receivers number every distinct audio/subtitle rendition in master order,
+                // counting the same rendition repeated across groups only once.
+                var dedupeKey = kind + "|" + (attrs.GetValueOrDefault("LANGUAGE") ?? "") + "|" +
+                    (attrs.GetValueOrDefault("NAME") ?? attrs.GetValueOrDefault("INSTREAM-ID") ?? attrs.GetValueOrDefault("URI") ?? "");
+                if (!renditionIndices.TryGetValue(dedupeKey, out var index))
+                {
+                    index = nextIndex++;
+                    renditionIndices[dedupeKey] = index;
+                }
+                var uri = attrs.GetValueOrDefault("URI") ?? "";
+                if (kind == "subtitle")
+                {
+                    firstSubtitle ??= index;
+                    if (ourSubtitle == null && uri.Contains("/details/SubtitleHLS", StringComparison.OrdinalIgnoreCase))
+                        ourSubtitle = index;
+                }
             }
+            return ourSubtitle ?? firstSubtitle;
         }
         catch (Exception ex)
         {
@@ -503,7 +633,10 @@ public sealed class AirPlayCastingDevice : CastingDevice
             var ct = cts.Token;
             long? persistentId = wantSubtitles ? await ResolveSubtitlePersistentIdAsync(masterUrl, ct) : null;
             if (wantSubtitles && !persistentId.HasValue)
-                persistentId = 0; // Grayjay's HLS wrapper adds a single subtitle rendition as the first media entry.
+            {
+                Logger.w(nameof(AirPlayCastingDevice), $"Could not find an AirPlay subtitle rendition in {masterUrl}");
+                return;
+            }
             await Task.Delay(1200, ct);
             if (_stopped || _session != session) return;
 
@@ -543,32 +676,40 @@ public sealed class AirPlayCastingDevice : CastingDevice
 
     public override void Stop()
     {
-        _stopped = true;
-        _hasLoaded = false;
-        _ended = false;
-        try { _connectCts?.Cancel(); } catch { }
-        _connectCts?.Dispose();
-        _connectCts = null;
-        _pinTcs?.TrySetCanceled();
-        _pinTcs = null;
-        var session = _session;
-        _session = null;
+        AirPlaySession? session;
+        AirPlayConnection? connection;
+        lock (_stateLock)
+        {
+            _stopped = true;
+            _hasLoaded = false;
+            _ended = false;
+            try { _connectCts?.Cancel(); } catch { }
+            _connectCts?.Dispose();
+            _connectCts = null;
+            _pinTcs?.TrySetCanceled();
+            _pinTcs = null;
+            session = _session;
+            _session = null;
+            connection = _connection;
+            _connection = null;
+            _localEndPoint = null;
+        }
         if (session != null)
         {
             try { Task.Run(async () => await session.DisposeAsync()).Wait(1500); } catch { }
         }
-        var connection = _connection;
-        _connection = null;
         try { connection?.Dispose(); } catch { }
-        _localEndPoint = null;
         if (ConnectionState.State != CastConnectionState.Disconnected)
             ConnectionState.SetState(CastConnectionState.Disconnected);
     }
 
     public override void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
         try { Stop(); } catch { }
     }
 }

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Grayjay.Desktop.POC;
 
@@ -22,6 +23,8 @@ public sealed class AirPlayCredentialStore
         try
         {
             var json = File.ReadAllText(_path);
+            if (!OperatingSystem.IsWindows())
+                TryTightenPermissions(_path);
             var items = JsonSerializer.Deserialize<List<AirPlayCredentials>>(json);
             if (items == null) return;
             foreach (var item in items)
@@ -37,18 +40,58 @@ public sealed class AirPlayCredentialStore
     private void Persist()
     {
         if (string.IsNullOrEmpty(_path)) return;
+        string? tmp = null;
         try
         {
             var items = _credentials.Values.ToList();
             var json = JsonSerializer.Serialize(items, new JsonSerializerOptions { WriteIndented = true });
             var dir = Path.GetDirectoryName(_path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(_path, json);
+            tmp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            if (OperatingSystem.IsWindows())
+            {
+                File.WriteAllText(tmp, json);
+            }
+            else
+            {
+                var options = new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                };
+                using var stream = new FileStream(tmp, options);
+                var bytes = Encoding.UTF8.GetBytes(json);
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, _path, overwrite: true);
+            tmp = null;
+            if (!OperatingSystem.IsWindows())
+                TryTightenPermissions(_path);
         }
         catch (Exception ex)
         {
             Logger.w(nameof(AirPlayCredentialStore), $"Failed to save AirPlay credentials: {ex.Message}");
         }
+        finally
+        {
+            if (tmp != null)
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+    }
+
+    private static void TryTightenPermissions(string path)
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows() && File.Exists(path))
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        catch { }
     }
 
     public AirPlayCredentials? Get(string deviceKey)

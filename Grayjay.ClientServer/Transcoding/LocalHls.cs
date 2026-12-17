@@ -37,7 +37,7 @@ public static class LocalHls
         public Dictionary<string, string> Headers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
 
-    private static readonly string CacheRoot = Path.Combine(Path.GetTempPath(), "grayjay-airplay-hls");
+    private static readonly string CacheRoot = BuildCacheRoot();
     private static readonly ConcurrentDictionary<string, PreparedHls> Entries = new();
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> BuildLocks = new();
     private static readonly HttpClient HttpClient = CreateHttpClient();
@@ -45,6 +45,79 @@ public static class LocalHls
     private const int ChunkSize = 2 * 1024 * 1024;
     private const int MaxWorkers = 10;
     private const int MaxAttempts = 5;
+    private const long MaxSourceBytes = 8L * 1024 * 1024 * 1024;
+    private const long MinFreeBytes = 512L * 1024 * 1024;
+
+    private static string BuildCacheRoot()
+    {
+        var user = Environment.UserName ?? "user";
+        var safe = new string(user.Select(ch => char.IsLetterOrDigit(ch) || ch == '-' || ch == '_' ? ch : '_').ToArray());
+        if (string.IsNullOrEmpty(safe)) safe = "user";
+        return Path.Combine(Path.GetTempPath(), $"grayjay-airplay-hls-{safe}");
+    }
+
+    private static void EnsureCacheRoot()
+    {
+        if (Directory.Exists(CacheRoot))
+        {
+            var attrs = File.GetAttributes(CacheRoot);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"Refusing to use symlinked cache directory '{CacheRoot}'.");
+            if (!OperatingSystem.IsWindows())
+            {
+                try { File.SetUnixFileMode(CacheRoot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); } catch { }
+            }
+            return;
+        }
+        Directory.CreateDirectory(CacheRoot);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(CacheRoot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    private static async Task<IDisposable> AcquireCacheLockAsync(string key, CancellationToken ct)
+    {
+        EnsureCacheRoot();
+        var lockPath = Path.Combine(CacheRoot, key + ".lock");
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (IOException)
+            {
+                await Task.Delay(250, ct);
+            }
+        }
+    }
+
+    private static long GetAvailableFreeBytes(string path)
+    {
+        try
+        {
+            var full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            DriveInfo? best = null;
+            int bestLen = -1;
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                try
+                {
+                    if (!drive.IsReady) continue;
+                    var root = Path.GetFullPath(drive.RootDirectory.FullName).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    if (full.StartsWith(root, comparison) && root.Length > bestLen)
+                    {
+                        best = drive;
+                        bestLen = root.Length;
+                    }
+                }
+                catch { }
+            }
+            return best?.AvailableFreeSpace ?? 0;
+        }
+        catch { return 0; }
+    }
 
     private static HttpClient CreateHttpClient()
     {
@@ -133,12 +206,17 @@ public static class LocalHls
 
         var gate = BuildLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
+        IDisposable? cacheLock = null;
         try
         {
             if (Entries.TryGetValue(key, out cached) && File.Exists(Path.Combine(cacheDir, "index.m3u8")) && File.Exists(Path.Combine(cacheDir, "meta.json")))
                 return cached;
 
+            EnsureCacheRoot();
             CleanupCache();
+            cacheLock = await AcquireCacheLockAsync(key, cancellationToken);
+            if (Entries.TryGetValue(key, out cached) && File.Exists(Path.Combine(cacheDir, "index.m3u8")) && File.Exists(Path.Combine(cacheDir, "meta.json")))
+                return cached;
 
             var meta = new PreparedHls
             {
@@ -168,7 +246,7 @@ public static class LocalHls
                 return meta;
             }
 
-            Directory.CreateDirectory(CacheRoot);
+            EnsureCacheRoot();
             var staging = Path.Combine(CacheRoot, $"{key}.building-{Guid.NewGuid():N}");
             Directory.CreateDirectory(staging);
             try
@@ -254,6 +332,7 @@ public static class LocalHls
         }
         finally
         {
+            cacheLock?.Dispose();
             gate.Release();
         }
     }
@@ -267,6 +346,11 @@ public static class LocalHls
     private static async Task DownloadToFileAsync(InputSpec spec, string outputPath, CancellationToken cancellationToken)
     {
         var (totalLength, rangeSupported, finalUrl) = await ProbeAsync(spec, cancellationToken);
+        if (totalLength > MaxSourceBytes)
+            throw new InvalidOperationException($"Video source is too large for AirPlay casting ({totalLength / (1024.0 * 1024.0 * 1024.0):F1} GB; limit is {MaxSourceBytes / (1024 * 1024 * 1024)} GB).");
+        var available = GetAvailableFreeBytes(CacheRoot);
+        if (totalLength > 0 && available > 0 && totalLength > Math.Max(0, available - MinFreeBytes))
+            throw new InvalidOperationException($"Not enough free temporary disk space to prepare the AirPlay stream ({totalLength / (1024.0 * 1024.0):F0} MB needed, {available / (1024.0 * 1024.0):F0} MB available).");
         if (!rangeSupported || totalLength <= 0)
         {
             await DownloadSequentialAsync(spec, outputPath, cancellationToken);
@@ -403,9 +487,27 @@ public static class LocalHls
         throw new IOException($"Failed to download chunk {start}-{end}: {lastError?.Message}", lastError);
     }
 
+    private static async Task CopyToFileWithLimitAsync(HttpContent content, Stream destination, long maxBytes, CancellationToken ct)
+    {
+        await using var source = await content.ReadAsStreamAsync(ct);
+        var buffer = new byte[81920];
+        long total = 0;
+        int read;
+        while ((read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
+        {
+            total += read;
+            if (total > maxBytes)
+                throw new InvalidOperationException($"Source exceeds the maximum allowed size for AirPlay casting ({maxBytes / (1024 * 1024 * 1024)} GB).");
+            await destination.WriteAsync(buffer.AsMemory(0, read), ct);
+        }
+    }
+
     private static async Task DownloadSequentialAsync(InputSpec spec, string outputPath, CancellationToken cancellationToken)
     {
         var url = spec.Url!;
+        var available = GetAvailableFreeBytes(CacheRoot);
+        if (available > 0 && available <= MinFreeBytes)
+            throw new InvalidOperationException("Not enough free temporary disk space to prepare the AirPlay stream.");
         for (int attempt = 1; attempt <= MaxAttempts; attempt++)
         {
             try
@@ -417,8 +519,10 @@ public static class LocalHls
                 {
                     if (resp.StatusCode != HttpStatusCode.OK && resp.StatusCode != HttpStatusCode.PartialContent)
                         throw new IOException($"HTTP {(int)resp.StatusCode}");
+                    if (resp.Content.Headers.ContentLength is long contentLength && contentLength > MaxSourceBytes)
+                        throw new InvalidOperationException($"Source is too large for AirPlay casting (limit is {MaxSourceBytes / (1024 * 1024 * 1024)} GB).");
                     await using var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite, 81920, useAsync: true);
-                    await resp.Content.CopyToAsync(fs, cts.Token);
+                    await CopyToFileWithLimitAsync(resp.Content, fs, MaxSourceBytes, cts.Token);
                     await fs.FlushAsync(cancellationToken);
                 }
                 return;

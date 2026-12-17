@@ -216,15 +216,31 @@ public static class BinaryPlist
 
     private sealed class Decoder
     {
+        private const int MaxDepth = 32;
+        private const long MaxCollectionItems = 1_000_000;
         public readonly byte[] Data;
         public readonly int RefSize;
         public readonly long OffsetsOffset;
         public readonly int OffsetSize;
-        public Decoder(byte[] data, int offsetSize, int refSize, long offsetsOffset)
-        { Data = data; OffsetSize = offsetSize; RefSize = refSize; OffsetsOffset = offsetsOffset; }
+        public readonly long NumObjects;
 
-        public object? ReadObject(long offset)
+        public Decoder(byte[] data, int offsetSize, int refSize, long offsetsOffset, long numObjects)
         {
+            Data = data;
+            OffsetSize = offsetSize;
+            RefSize = refSize;
+            OffsetsOffset = offsetsOffset;
+            NumObjects = numObjects;
+        }
+
+        public object? ReadObject(long offset) => ReadObject(offset, 0);
+
+        private object? ReadObject(long offset, int depth)
+        {
+            if (depth > MaxDepth)
+                throw new InvalidDataException("bplist nesting exceeds the maximum allowed depth");
+            if (offset < 0 || offset >= Data.Length)
+                throw new InvalidDataException("bplist object offset out of range");
             int pos = (int)offset;
             byte marker = Data[pos];
             int type = marker >> 4;
@@ -235,6 +251,8 @@ public static class BinaryPlist
                     return info switch { 0x0 => null, 0x8 => false, 0x9 => true, 0xF => null, _ => null };
                 case 0x1:
                     {
+                        if (info > 3)
+                            throw new InvalidDataException($"Unsupported bplist int size {info}");
                         int size = 1 << info;
                         ulong v = ReadUInt(Data, pos + 1, size);
                         if (size == 8 && (v >> 63) != 0)
@@ -244,20 +262,28 @@ public static class BinaryPlist
                 case 0x2:
                     {
                         if (info == 2)
+                        {
+                            EnsureRange(pos + 1, 4);
                             return (double)BinaryPrimitives.ReadSingleBigEndian(Data.AsSpan(pos + 1, 4));
+                        }
                         if (info == 3)
+                        {
+                            EnsureRange(pos + 1, 8);
                             return BinaryPrimitives.ReadDoubleBigEndian(Data.AsSpan(pos + 1, 8));
+                        }
                         throw new InvalidDataException($"Unsupported bplist real size {info}");
                     }
                 case 0x3:
                     {
                         if (info != 3) throw new InvalidDataException($"Unsupported bplist date size {info}");
+                        EnsureRange(pos + 1, 8);
                         double sec = BinaryPrimitives.ReadDoubleBigEndian(Data.AsSpan(pos + 1, 8));
                         return new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(sec);
                     }
                 case 0x4:
                     {
                         var (len, dataPos) = ReadLength(pos, info);
+                        EnsureRange(dataPos, len);
                         var outBytes = new byte[len];
                         Array.Copy(Data, dataPos, outBytes, 0, len);
                         return outBytes;
@@ -265,11 +291,15 @@ public static class BinaryPlist
                 case 0x5:
                     {
                         var (len, dataPos) = ReadLength(pos, info);
+                        EnsureRange(dataPos, len);
                         return Encoding.Latin1.GetString(Data, dataPos, (int)len);
                     }
                 case 0x6:
                     {
                         var (len, dataPos) = ReadLength(pos, info);
+                        if (len > int.MaxValue / 2)
+                            throw new InvalidDataException("bplist string length out of range");
+                        EnsureRange(dataPos, len * 2);
                         return Encoding.BigEndianUnicode.GetString(Data, dataPos, (int)(len * 2));
                     }
                 case 0x8:
@@ -281,24 +311,30 @@ public static class BinaryPlist
                 case 0xC:
                     {
                         var (count, refPos) = ReadLength(pos, info);
-                        var list = new List<object?>((int)count);
+                        if (count < 0 || count > MaxCollectionItems)
+                            throw new InvalidDataException("bplist array length out of range");
+                        EnsureRange(refPos, checked(count * RefSize));
+                        var list = new List<object?>((int)Math.Min(count, 4096));
                         for (long i = 0; i < count; i++)
                         {
-                            long refIdx = (long)ReadUInt(Data, refPos + (int)(i * RefSize), RefSize);
-                            list.Add(ReadObject(ReadOffset(refIdx)));
+                            long refIdx = (long)ReadUInt(Data, refPos + (long)i * RefSize, RefSize);
+                            list.Add(ReadObject(ReadOffset(refIdx), depth + 1));
                         }
                         return list;
                     }
                 case 0xD:
                     {
                         var (count, refPos) = ReadLength(pos, info);
-                        var dict = new Dictionary<string, object?>((int)count);
+                        if (count < 0 || count > MaxCollectionItems)
+                            throw new InvalidDataException("bplist dictionary length out of range");
+                        EnsureRange(refPos, checked(count * 2 * RefSize));
+                        var dict = new Dictionary<string, object?>((int)Math.Min(count, 4096));
                         for (long i = 0; i < count; i++)
                         {
-                            long keyRef = (long)ReadUInt(Data, refPos + (int)(i * RefSize), RefSize);
-                            long valRef = (long)ReadUInt(Data, refPos + (int)((count + i) * RefSize), RefSize);
-                            var key = ReadObject(ReadOffset(keyRef));
-                            var val = ReadObject(ReadOffset(valRef));
+                            long keyRef = (long)ReadUInt(Data, refPos + (long)i * RefSize, RefSize);
+                            long valRef = (long)ReadUInt(Data, refPos + (long)(count + i) * RefSize, RefSize);
+                            var key = ReadObject(ReadOffset(keyRef), depth + 1);
+                            var val = ReadObject(ReadOffset(valRef), depth + 1);
                             dict[key?.ToString() ?? ""] = val;
                         }
                         return dict;
@@ -308,8 +344,16 @@ public static class BinaryPlist
             }
         }
 
+        private void EnsureRange(long offset, long length)
+        {
+            if (offset < 0 || length < 0 || offset > Data.Length - length)
+                throw new InvalidDataException("bplist object exceeds the data bounds");
+        }
+
         private long ReadOffset(long objectIndex)
         {
+            if (objectIndex < 0 || objectIndex >= NumObjects)
+                throw new InvalidDataException("bplist object reference out of range");
             return (long)ReadUInt(Data, OffsetsOffset + objectIndex * OffsetSize, OffsetSize);
         }
 
@@ -317,25 +361,39 @@ public static class BinaryPlist
         {
             if (info < 15)
                 return (info, pos + 1);
+            if (pos + 1 >= Data.Length)
+                throw new InvalidDataException("Truncated bplist length");
             byte marker = Data[pos + 1];
+            if ((marker >> 4) != 1)
+                throw new InvalidDataException("Unsupported bplist length marker");
             int size = 1 << (marker & 0x0F);
-            ulong len = ReadUInt(Data, pos + 2, size);
-            return ((long)len, pos + 2 + size);
+            if (size > 8)
+                throw new InvalidDataException("bplist length integer is too large");
+            var len = (long)ReadUInt(Data, pos + 2, size);
+            if (len < 0)
+                throw new InvalidDataException("Negative bplist length");
+            return (len, pos + 2 + size);
         }
     }
 
     private static ulong ReadUInt(byte[] data, long offset, int size)
     {
+        if (offset < 0 || size <= 0 || size > 8 || offset > data.Length - size)
+            throw new InvalidDataException("bplist integer read exceeds the data bounds");
         ulong v = 0;
         for (int i = 0; i < size; i++)
             v = (v << 8) | data[offset + i];
         return v;
     }
 
+    private const int MaxPlistBytes = 16 * 1024 * 1024;
+
     public static object? Decode(byte[] data)
     {
         if (data == null || data.Length < 40)
             throw new InvalidDataException("Not a binary plist");
+        if (data.Length > MaxPlistBytes)
+            throw new InvalidDataException("Binary plist is too large");
         if (Encoding.ASCII.GetString(data, 0, 6) != "bplist")
             throw new InvalidDataException("Not a binary plist");
         int trailerPos = data.Length - 32;
@@ -346,7 +404,9 @@ public static class BinaryPlist
         long offsetTableOffset = (long)ReadUInt(data, trailerPos + 24, 8);
         if (offsetSize < 1 || offsetSize > 4 || refSize < 1 || refSize > 8 || numObjects <= 0 || topObject < 0 || topObject >= numObjects)
             throw new InvalidDataException("Invalid bplist trailer");
-        var decoder = new Decoder(data, offsetSize, refSize, offsetTableOffset);
+        if (offsetTableOffset < 0 || offsetTableOffset >= trailerPos || numObjects > (trailerPos - offsetTableOffset) / offsetSize)
+            throw new InvalidDataException("Invalid bplist offset table");
+        var decoder = new Decoder(data, offsetSize, refSize, offsetTableOffset, numObjects);
         long topOffset = (long)ReadUInt(data, offsetTableOffset + topObject * offsetSize, offsetSize);
         return decoder.ReadObject(topOffset);
     }
