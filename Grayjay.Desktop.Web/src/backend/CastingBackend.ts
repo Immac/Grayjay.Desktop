@@ -70,6 +70,10 @@ export abstract class CastingBackend {
         await Backend.GET("/casting/MediaResume");
     }
 
+    static async prepareNext(url: string): Promise<void> {
+        await Backend.GET("/casting/PrepareNext?url=" + encodeURIComponent(url));
+    }
+
     static async mediaLoad(obj: { streamType: string, resumePosition: Duration, duration: Duration, sourceSelected: SourceSelected, speed?: number, tag?: string, title?: string, videoQualityHeight?: number }): Promise<void> {
         await Backend.GET(`/casting/MediaLoad?streamType=${encodeURIComponent(obj.streamType)}` +
             `&resumePosition=${encodeURIComponent(obj.resumePosition.as("seconds"))}` +

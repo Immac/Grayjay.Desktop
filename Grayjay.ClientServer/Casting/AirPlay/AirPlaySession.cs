@@ -91,6 +91,8 @@ public sealed class AirPlaySession : IAsyncDisposable
     public event Action<AirPlayRemoteCommand>? RemoteCommandReceived;
     public event Action<double>? VolumeChanged;
 
+    public string? CurrentItemId => _currentItemId;
+
     private AirPlaySession(AirPlayConnection control, string host, AirPlaySenderIdentity identity)
     {
         _control = control;
@@ -296,6 +298,46 @@ public sealed class AirPlaySession : IAsyncDisposable
         }
         tcs?.TrySetException(error);
     }
+
+    public async Task<string> QueueNextAsync(string url, string mediaType, int actionAtItemEnd, CancellationToken ct)
+    {
+        if (_closing) throw new ObjectDisposedException(nameof(AirPlaySession));
+        var itemId = Guid.NewGuid().ToString().ToUpperInvariant();
+        await SendCommandAsync(new Dictionary<string, object?>
+        {
+            ["type"] = "insertPlayQueueItem",
+            ["item"] = new Dictionary<string, object?>
+            {
+                ["uuid"] = itemId,
+                ["mediaType"] = mediaType,
+                ["Content-Location"] = url,
+                ["Start-Position"] = CmTime(TimeSpan.Zero),
+            }
+        }, ct);
+        await SendCommandAsync(new Dictionary<string, object?>
+        {
+            ["type"] = "setProperty",
+            ["property"] = "isInterestedInDateRange",
+            ["value"] = true,
+            ["item"] = new Dictionary<string, object?> { ["uuid"] = itemId },
+        }, ct);
+        await SendCommandAsync(new Dictionary<string, object?>
+        {
+            ["type"] = "setProperty",
+            ["property"] = "actionAtItemEnd",
+            ["value"] = (long)actionAtItemEnd,
+        }, ct);
+        Logger.i(nameof(AirPlaySession), $"Queued next AirPlay item {itemId} (actionAtItemEnd={actionAtItemEnd})");
+        return itemId;
+    }
+
+    public Task SetActionAtItemEndAsync(long value, CancellationToken ct) =>
+        SendCommandAsync(new Dictionary<string, object?>
+        {
+            ["type"] = "setProperty",
+            ["property"] = "actionAtItemEnd",
+            ["value"] = value,
+        }, ct);
 
     public Task SetRateAsync(double rate, CancellationToken ct) => SetRateInternalAsync(rate, ct);
 
@@ -519,9 +561,9 @@ public sealed class AirPlaySession : IAsyncDisposable
             return;
         }
         if (inner.GetValueOrDefault("item") is Dictionary<string, object?> acceptedItem
-            && acceptedItem.GetValueOrDefault("uuid") is string acceptedUuid
-            && acceptedUuid == _currentItemId)
+            && acceptedItem.GetValueOrDefault("uuid") is string acceptedUuid)
         {
+            _currentItemId = acceptedUuid;
             SignalItemAccepted();
         }
         // Playback state arrives either as {type:"playbackState", name:"playing"} or
@@ -668,6 +710,9 @@ public sealed class AirPlaySession : IAsyncDisposable
 
     private void HandlePlaybackInfo(Dictionary<string, object?> info)
     {
+        if (info.GetValueOrDefault("item") is Dictionary<string, object?> currentItem
+            && currentItem.GetValueOrDefault("uuid") is string currentUuid)
+            _currentItemId = currentUuid;
         var stateName = info.GetValueOrDefault("playbackState") as string;
         var state = MapState(stateName);
         if (state != AirPlayPlaybackState.Unknown)

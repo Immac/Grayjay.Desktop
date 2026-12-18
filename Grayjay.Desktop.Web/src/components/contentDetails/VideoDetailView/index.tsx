@@ -447,6 +447,14 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
         }
     };
 
+    const nextQueueVideo$ = createMemo(() => {
+        const currentIndex = video?.index();
+        const nextIndex = nextVideoIndex();
+        if (currentIndex === undefined || nextIndex === undefined || nextIndex === currentIndex)
+            return undefined;
+        return video?.queue()?.[nextIndex];
+    });
+
     const handleEnded = async () => {
         const currentIndex = video?.index();
         if (currentIndex === undefined) {
@@ -1841,6 +1849,7 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                     <div style="height: 100%;" ref={videoContainer}>
                         <VideoPlayerView ref={setVideoPlayerContainerRef}
                             video={videoLoaded$()}
+                            nextVideoUrl={nextQueueVideo$()?.url}
                             chapters={((!isMinimized()) ? videoChapters$() : undefined) ?? undefined}
                             eventMoved={eventMoved}
                             eventRestart={eventRestart}

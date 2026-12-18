@@ -403,6 +403,7 @@ public class StateCasting : IDisposable
 
         if (clearPersistedTarget)
             SaveLastCastTarget(null);
+        Grayjay.ClientServer.Controllers.CastingController.CancelPrepareNext();
 
         UmpCasting.Stop();
         _ = BroadcastPinRequiredClear();

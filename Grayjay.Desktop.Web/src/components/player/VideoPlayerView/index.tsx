@@ -5,7 +5,7 @@ import { Duration } from 'luxon';
 import { SourceSelected } from '../../contentDetails/VideoDetailView';
 import { DetailsBackend, ISourceDrm } from '../../../backend/DetailsBackend';
 import { SourceFallbackRecovery } from './sourceFallback';
-import { CastConnectionState, useCasting } from '../../../contexts/Casting';
+import { CastConnectionState, CastProtocolType, useCasting } from '../../../contexts/Casting';
 import { CastingBackend } from '../../../backend/CastingBackend';
 import { Event0 } from "../../../utility/Event";
 import * as dashjs from 'dashjs';
@@ -61,6 +61,7 @@ interface VideoProps {
     onVideoDimensionsChanged: (width: number, height: number) => void;
     children: JSX.Element;
     video?: IPlatformVideoDetails,
+    nextVideoUrl?: string,
     source?: SourceSelected;
     sourceQuality?: number;
     sourceQualityHeight?: number;
@@ -537,6 +538,34 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
         props.onEnded?.();
         console.info("casting video ended");
     }));
+
+    let preparedNextKey: string | undefined;
+    createEffect(() => {
+        const nextUrl = props.nextVideoUrl;
+        if (!nextUrl) {
+            preparedNextKey = undefined;
+            return;
+        }
+        if (!isCasting()
+            || casting?.activeDevice.device()?.type !== CastProtocolType.Airplay
+            || casting?.activeDevice.state() !== CastConnectionState.Connected)
+            return;
+        const durationMs = duration().as("milliseconds");
+        const positionMs = position().as("milliseconds");
+        if (!Number.isFinite(durationMs) || durationMs <= 0)
+            return;
+        const remainingMs = durationMs - positionMs;
+        const key = `${props.video?.url ?? ""}|${nextUrl}`;
+        if (remainingMs > 10000 || remainingMs < 0) {
+            if (remainingMs > 15000 && preparedNextKey === key)
+                preparedNextKey = undefined;
+            return;
+        }
+        if (preparedNextKey === key)
+            return;
+        preparedNextKey = key;
+        void CastingBackend.prepareNext(nextUrl).catch(e => console.warn("Failed to prepare next cast video", e));
+    });
 
     // Only a time reported by the device moves the position; the last report may be stale.
     createEffect(on(casting.activeDevice.time, (time) => {

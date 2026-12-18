@@ -28,6 +28,10 @@ public sealed class AirPlayCastingDevice : CastingDevice
     private string? _lastThumbnailUrl;
     private double? _lastSpeed;
     private bool _ended;
+    private string? _queuedToken;
+    private string? _queuedContentId;
+    private string? _queuedItemId;
+    private bool _queuedTransitioned;
 
     /// <summary>Raised when a PIN is shown on the TV; argument is true when a previous PIN was rejected and a new one is shown.</summary>
     public event Action<bool>? PinRequested;
@@ -317,6 +321,7 @@ public sealed class AirPlayCastingDevice : CastingDevice
     /// </summary>
     private async Task<AirPlaySession> SwapSessionLockedAsync(string host, int port, CancellationToken ct)
     {
+        ClearQueuedNext();
         AirPlaySession? old;
         AirPlayConnection? oldConnection;
         lock (_stateLock)
@@ -411,6 +416,11 @@ public sealed class AirPlayCastingDevice : CastingDevice
     private void OnSessionPlaybackState(AirPlayPlaybackState state)
     {
         Logger.i(nameof(AirPlayCastingDevice), $"AirPlay playback state: {state}");
+        if (_queuedToken != null && _ended && (state == AirPlayPlaybackState.Loading || state == AirPlayPlaybackState.Playing))
+        {
+            _queuedTransitioned = true;
+            _ended = false;
+        }
         switch (state)
         {
             case AirPlayPlaybackState.Playing:
@@ -427,7 +437,11 @@ public sealed class AirPlayCastingDevice : CastingDevice
     private void OnSessionTime(TimeSpan time)
     {
         if (_ended && PlaybackState.Duration > TimeSpan.Zero && time < PlaybackState.Duration - TimeSpan.FromSeconds(2))
+        {
             _ended = false;
+            if (_queuedToken != null)
+                _queuedTransitioned = true;
+        }
         PlaybackState.SetTime(time);
     }
     private void OnSessionDuration(TimeSpan duration) => PlaybackState.SetDuration(duration);
@@ -467,6 +481,7 @@ public sealed class AirPlayCastingDevice : CastingDevice
             _connection = null;
             _hasLoaded = false;
             _localEndPoint = null;
+            ClearQueuedNext();
             try { _connectCts?.Dispose(); } catch { }
             _connectCts = null;
         }
@@ -557,6 +572,51 @@ public sealed class AirPlayCastingDevice : CastingDevice
                 throw new AirPlayProtocolException("AirPlay receivers cannot play DASH streams. Choose a source with HLS or a direct video URL.");
             var mediaType = type.Contains("mpegurl", StringComparison.OrdinalIgnoreCase) ? "streaming" : "file";
             int subtitleIndex = ParseSubtitleIndex(contentId);
+            var incomingToken = ParseHlsToken(contentId);
+            if (_queuedToken != null && session != null && ConnectionState.State == CastConnectionState.Connected
+                && incomingToken != null && string.Equals(incomingToken, _queuedToken, StringComparison.OrdinalIgnoreCase))
+            {
+                bool started = session.CurrentItemId == _queuedItemId || _queuedTransitioned;
+                if (!started && _ended && _queuedItemId != null)
+                {
+                    var deadline = Environment.TickCount64 + 5000;
+                    while (Environment.TickCount64 < deadline && !cancellationToken.IsCancellationRequested)
+                    {
+                        if (!ReferenceEquals(_session, session))
+                            break;
+                        if (session.CurrentItemId == _queuedItemId || _queuedTransitioned)
+                        {
+                            started = true;
+                            break;
+                        }
+                        await Task.Delay(100, cancellationToken);
+                    }
+                }
+                if (started && ReferenceEquals(_session, session))
+                {
+                    Logger.i(nameof(AirPlayCastingDevice), $"Adopting queued AirPlay item for next video (token {incomingToken})");
+                    ClearQueuedNext();
+                    _ended = false;
+                    _lastContentId = contentId;
+                    _lastMediaType = mediaType;
+                    _lastStreamType = streamType;
+                    _lastTitle = title;
+                    _lastThumbnailUrl = thumbnailUrl;
+                    _lastSpeed = speed;
+                    _hasLoaded = true;
+                    if (speed.HasValue)
+                        _lastRate = speed.Value;
+                    try { await session.SetActionAtItemEndAsync(1, cancellationToken); } catch { }
+                    if (mediaType == "streaming")
+                        _ = Task.Run(() => SyncSubtitleSelectionAsync(session, contentId, subtitleIndex >= 0));
+                    return;
+                }
+                ClearQueuedNext();
+            }
+            else if (_queuedToken != null)
+            {
+                ClearQueuedNext();
+            }
             if (_hasLoaded && _host != null && _port > 0)
                 session = await SwapSessionLockedAsync(_host, _port, cancellationToken);
             _ended = false;
@@ -572,6 +632,36 @@ public sealed class AirPlayCastingDevice : CastingDevice
                 _lastRate = speed.Value;
             if (mediaType == "streaming")
                 _ = Task.Run(() => SyncSubtitleSelectionAsync(session, contentId, subtitleIndex >= 0));
+        }
+        finally
+        {
+            _operationLock.Release();
+        }
+    }
+
+    public async Task<string?> QueueNextAsync(string contentId, string contentType, int actionAtItemEnd, CancellationToken cancellationToken = default)
+    {
+        await _operationLock.WaitAsync(cancellationToken);
+        try
+        {
+            var session = _session;
+            if (session == null || ConnectionState.State != CastConnectionState.Connected)
+                return null;
+            var token = ParseHlsToken(contentId);
+            if (string.IsNullOrEmpty(token))
+                return null;
+            if (_queuedToken != null)
+                return string.Equals(_queuedToken, token, StringComparison.OrdinalIgnoreCase) ? _queuedItemId : null;
+            var mediaType = contentType.Contains("mpegurl", StringComparison.OrdinalIgnoreCase) ? "streaming" : "file";
+            var itemId = await session.QueueNextAsync(contentId, mediaType, actionAtItemEnd, cancellationToken);
+            if (!string.IsNullOrEmpty(itemId))
+            {
+                _queuedToken = token;
+                _queuedContentId = contentId;
+                _queuedItemId = itemId;
+                _queuedTransitioned = false;
+            }
+            return itemId;
         }
         finally
         {
@@ -643,6 +733,7 @@ public sealed class AirPlayCastingDevice : CastingDevice
 
     private async Task LoadAtLockedAsync(string contentId, string mediaType, TimeSpan position, CancellationToken cancellationToken)
     {
+        ClearQueuedNext();
         var session = await EnsureSessionLockedAsync(cancellationToken);
         if (_hasLoaded)
             session = await SwapSessionLockedAsync(_host!, _port, cancellationToken);
@@ -712,6 +803,31 @@ public sealed class AirPlayCastingDevice : CastingDevice
         {
             _operationLock.Release();
         }
+    }
+
+    private void ClearQueuedNext()
+    {
+        _queuedToken = null;
+        _queuedContentId = null;
+        _queuedItemId = null;
+        _queuedTransitioned = false;
+    }
+
+    private static string? ParseHlsToken(string url)
+    {
+        try
+        {
+            int q = url.IndexOf('?');
+            if (q < 0) return null;
+            foreach (var part in url[(q + 1)..].Split('&'))
+            {
+                var kv = part.Split('=', 2);
+                if (kv.Length == 2 && kv[0].Equals("token", StringComparison.OrdinalIgnoreCase))
+                    return Uri.UnescapeDataString(kv[1]);
+            }
+        }
+        catch { }
+        return null;
     }
 
     private static int ParseSubtitleIndex(string url)
@@ -861,6 +977,7 @@ public sealed class AirPlayCastingDevice : CastingDevice
             _stopped = true;
             _hasLoaded = false;
             _ended = false;
+            ClearQueuedNext();
             try { _connectCts?.Cancel(); } catch { }
             _connectCts?.Dispose();
             _connectCts = null;

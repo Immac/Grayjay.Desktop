@@ -177,7 +177,12 @@ public static class LocalHls
         }
     }
 
-    public static async Task<PreparedHls> PrepareAsync(WindowState state, IVideoSource video, IAudioSource? audio, CancellationToken cancellationToken, Action<double>? onProgress = null)
+    public static string? BuildCacheIdentity(string? contentUrl, int videoIndex, int audioIndex, bool videoIsLocal, bool audioIsLocal)
+        => string.IsNullOrWhiteSpace(contentUrl)
+            ? null
+            : $"{contentUrl}|{videoIndex}|{audioIndex}|{(videoIsLocal ? 1 : 0)}|{(audioIsLocal ? 1 : 0)}";
+
+    public static async Task<PreparedHls> PrepareAsync(WindowState state, IVideoSource video, IAudioSource? audio, CancellationToken cancellationToken, Action<double>? onProgress = null, string? cacheIdentity = null)
     {
         var videoSpec = video switch
         {
@@ -198,15 +203,14 @@ public static class LocalHls
         if (audio != null && audioSpec == null)
             throw new NotSupportedException("Could not resolve the audio source for AirPlay casting.");
 
-        var keySource = $"{DescribeSpec(videoSpec)}\n{DescribeSpec(audioSpec)}\n{video.Container}\n{video.Codec}\n{video.Width}x{video.Height}";
+        var keySource = !string.IsNullOrWhiteSpace(cacheIdentity)
+            ? $"{cacheIdentity}\n{video.Container}\n{video.Codec}\n{video.Width}x{video.Height}"
+            : $"{DescribeSpec(videoSpec)}\n{DescribeSpec(audioSpec)}\n{video.Container}\n{video.Codec}\n{video.Width}x{video.Height}";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(keySource))).Substring(0, 24).ToLowerInvariant();
         var cacheDir = Path.Combine(CacheRoot, key);
 
         if (Entries.TryGetValue(key, out var cached) && File.Exists(Path.Combine(cacheDir, "index.m3u8")) && File.Exists(Path.Combine(cacheDir, "meta.json")))
-        {
-            onProgress?.Invoke(1.0);
             return cached;
-        }
 
         var gate = BuildLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
@@ -214,19 +218,13 @@ public static class LocalHls
         try
         {
             if (Entries.TryGetValue(key, out cached) && File.Exists(Path.Combine(cacheDir, "index.m3u8")) && File.Exists(Path.Combine(cacheDir, "meta.json")))
-            {
-                onProgress?.Invoke(1.0);
                 return cached;
-            }
 
             EnsureCacheRoot();
             CleanupCache();
             cacheLock = await AcquireCacheLockAsync(key, cancellationToken);
             if (Entries.TryGetValue(key, out cached) && File.Exists(Path.Combine(cacheDir, "index.m3u8")) && File.Exists(Path.Combine(cacheDir, "meta.json")))
-            {
-                onProgress?.Invoke(1.0);
                 return cached;
-            }
 
             var meta = new PreparedHls
             {
@@ -254,7 +252,6 @@ public static class LocalHls
                 }
                 catch { }
                 Entries[key] = meta;
-                onProgress?.Invoke(1.0);
                 return meta;
             }
 
