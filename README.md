@@ -1,4 +1,10 @@
 > **Modified fork notice:** This repository is a modified fork of FUTO's Grayjay Desktop by Immac. It adds native AirPlay 2 casting support and related casting/HLS changes. It is distributed free of charge for non-commercial purposes under the Source First License 1.1 (see [LICENSE.md](LICENSE.md)).
+>
+> **Fork caveats and maintenance:** This is a self-maintained fork and is not affiliated with, endorsed by, or supported by FUTO or the Grayjay team. The upstream AirPlay pull request was closed by the Grayjay team, who noted that:
+> - It depends on a URL playback path that not every AirPlay receiver supports; Apple has also changed this behaviour between recent tvOS releases, so even Apple TVs are not a stable target.
+> - It cannot cast every source.
+>
+> This fork has only been tested on a Samsung UN55NU7090 (2018 Tizen) AirPlay 2 TV in the author's Linux setup. Other TV models, brands, Apple TVs, receivers, and sources are untested and may not work. We maintain this fork ourselves on a best-effort basis.
 
 
 # Grayjay Desktop
